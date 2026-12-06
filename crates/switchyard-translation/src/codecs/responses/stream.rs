@@ -7,6 +7,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::LlmResponseChunk;
+use crate::codecs::common::{
+    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
+};
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity,
     target_message_id_or_source_message_id, target_model_or_source_model,
@@ -14,12 +17,38 @@ use crate::codecs::stream::{
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
 
+use super::buffered::encode_responses_usage;
+
 /// Stream codec for OpenAI Responses API events.
 pub struct OpenAiResponsesStreamCodec;
 
 impl StreamCodec for OpenAiResponsesStreamCodec {
     fn format(&self) -> FormatId {
         WireFormat::OpenAiResponses.into()
+    }
+
+    fn is_terminal_event(&self, event: &Value) -> bool {
+        matches!(
+            event
+                .get("type")
+                .or_else(|| event.get("event"))
+                .and_then(Value::as_str),
+            Some("response.completed" | "response.incomplete" | "response.failed")
+        )
+    }
+
+    fn stops_at_terminal_event(&self) -> bool {
+        true
+    }
+
+    fn sse_done_is_terminal(&self) -> bool {
+        true
+    }
+
+    fn stamp_streamed_response_model(&self, event: &mut Value, served_model: &str) {
+        if let Some(response) = event.get_mut("response").and_then(Value::as_object_mut) {
+            response.insert("model".to_string(), Value::String(served_model.to_string()));
+        }
     }
 
     fn decode_event(
@@ -99,6 +128,9 @@ fn decode_responses_stream(
     state: &mut StreamTranslationState,
     event: &Value,
 ) -> Vec<LlmResponseChunk> {
+    // Opt-in raw capture of what the upstream actually sent, for diagnosing provider-specific
+    // event shapes: `RUST_LOG=switchyard_translation::responses::raw=trace`.
+    tracing::trace!(target: "switchyard_translation::responses::raw", raw = %event);
     let event_type = event
         .get("type")
         .or_else(|| event.get("event"))
@@ -124,30 +156,67 @@ fn decode_responses_stream(
                 model: state.model.clone(),
             }]
         }
-        Some("response.output_text.delta") => event
+        Some("response.output_text.delta" | "response.refusal.delta") => event
             .get("delta")
             .and_then(Value::as_str)
             .map(|text| {
+                if event_type == Some("response.refusal.delta") {
+                    state.stop_reason = Some("refusal".to_string());
+                }
+                let index = event
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let content_index = event
+                    .get("content_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                state
+                    .decoded_response_text
+                    .entry(index)
+                    .or_default()
+                    .entry(content_index)
+                    .or_default()
+                    .push_str(text);
                 vec![LlmResponseChunk::TextDelta {
-                    index: event
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
+                    index,
                     text: text.to_string(),
                 }]
             })
             .unwrap_or_default(),
+        Some("response.refusal.done") => {
+            let Some(text) = event.get("refusal").and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            let index = event
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let content_index = event
+                .get("content_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            decode_responses_refusal(state, index, content_index, text)
+        }
         Some("response.reasoning_text.delta") | Some("response.reasoning_summary_text.delta") => {
             event
                 .get("delta")
                 .or_else(|| event.get("text"))
                 .and_then(Value::as_str)
                 .map(|text| {
+                    let index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    // Recorded so `response.output_item.done`, which repeats the full
+                    // text, can tell it is a repeat.
+                    state
+                        .decoded_reasoning
+                        .entry(index)
+                        .or_default()
+                        .push_str(text);
                     vec![LlmResponseChunk::ReasoningDelta {
-                        index: event
-                            .get("output_index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize,
+                        index,
                         text: text.to_string(),
                     }]
                 })
@@ -162,7 +231,15 @@ fn decode_responses_stream(
             event
                 .get("delta")
                 .and_then(Value::as_str)
+                // The decoder reads a custom call's input only from its completed item.
+                .filter(|_| {
+                    !state
+                        .tool_states
+                        .get(&(output_index as usize))
+                        .is_some_and(|tool| tool.decoded_custom_call)
+                })
                 .map(|delta| {
+                    state.decoded_tool_call = true;
                     // Recorded so `response.output_item.done`, which repeats
                     // the complete arguments, can tell it is a repeat.
                     state
@@ -181,26 +258,97 @@ fn decode_responses_stream(
                 .unwrap_or_default()
         }
         Some("response.output_item.done") => decode_responses_output_item_done(event, state),
-        Some("response.completed") => {
+        Some("response.reasoning_text.done") | Some("response.reasoning_summary_text.done") => {
+            let index = event
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            event
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .filter(|_| {
+                    state
+                        .decoded_reasoning
+                        .get(&index)
+                        .is_none_or(String::is_empty)
+                })
+                .map(|text| {
+                    state.decoded_reasoning.insert(index, text.to_string());
+                    vec![LlmResponseChunk::ReasoningDelta {
+                        index,
+                        text: text.to_string(),
+                    }]
+                })
+                .unwrap_or_default()
+        }
+        Some("response.reasoning_summary_part.done") => {
+            let index = event
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            event
+                .get("part")
+                .and_then(|part| part.get("text"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .filter(|_| {
+                    state
+                        .decoded_reasoning
+                        .get(&index)
+                        .is_none_or(String::is_empty)
+                })
+                .map(|text| {
+                    state.decoded_reasoning.insert(index, text.to_string());
+                    vec![LlmResponseChunk::ReasoningDelta {
+                        index,
+                        text: text.to_string(),
+                    }]
+                })
+                .unwrap_or_default()
+        }
+        Some("response.completed" | "response.incomplete") => {
             let mut out = Vec::new();
-            if let Some(usage) = event
+            // Some providers send output only in the final snapshot. Reconcile it with
+            // decoded deltas before emitting the stop, without repeating streamed content.
+            if let Some(items) = event
                 .get("response")
-                .and_then(Value::as_object)
-                .and_then(|response| response.get("usage"))
-                .and_then(Value::as_object)
+                .and_then(|response| response.get("output"))
+                .and_then(Value::as_array)
             {
-                let usage = responses_usage(usage);
-                state.usage = usage.clone();
-                state.saw_backend_usage = true;
-                out.push(LlmResponseChunk::Usage(usage));
+                for (position, item) in items.iter().enumerate() {
+                    if let Some(item) = item.as_object() {
+                        out.extend(decode_responses_completed_item(item, position, state));
+                        if matches!(out.last(), Some(LlmResponseChunk::DecodeError { .. })) {
+                            return out;
+                        }
+                    }
+                }
             }
-            out.push(LlmResponseChunk::MessageStop { reason: None });
+            decode_terminal_usage(state, event, &mut out);
+            // A completed response that produced a tool call ended the turn to run that
+            // tool, not because the assistant was done. The buffered decoder reports tool
+            // use for such output; the stream must too, or stop-reason-driven tool loops
+            // (Anthropic `tool_use`, Chat `tool_calls`) stop without running the tool.
+            // Carries the Anthropic spelling because every encoder already maps it.
+            let reason = if event_type == Some("response.incomplete") {
+                let reason = match event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                {
+                    Some("content_filter") => "content_filter",
+                    _ => "max_tokens",
+                };
+                Some(reason.to_string())
+            } else {
+                state
+                    .stop_reason
+                    .clone()
+                    .or_else(|| state.decoded_tool_call.then(|| "tool_use".to_string()))
+            };
+            out.push(LlmResponseChunk::MessageStop { reason });
             out
         }
-        // Carries the Anthropic spelling because every encoder already maps it.
-        Some("response.incomplete") => vec![LlmResponseChunk::MessageStop {
-            reason: Some("max_tokens".to_string()),
-        }],
         Some("response.failed") => vec![LlmResponseChunk::StreamError {
             message: event
                 .get("response")
@@ -236,13 +384,58 @@ fn encode_responses_stream(
             ensure_responses_created(state)
         }
         LlmResponseChunk::TextDelta { text, .. } => encode_responses_text_delta(state, text),
-        LlmResponseChunk::ReasoningDelta { text, .. } => {
-            encode_responses_reasoning_delta(state, text)
+        LlmResponseChunk::ReasoningDelta { index, text } => {
+            encode_responses_reasoning_delta(state, index, text)
         }
-        LlmResponseChunk::ReasoningDetailsDelta { text, .. } if !text.is_empty() => {
-            encode_responses_reasoning_delta(state, text)
+        LlmResponseChunk::ReasoningDetailsDelta {
+            index,
+            details,
+            text,
+        } => {
+            // Encrypted reasoning has no streamable text, but the item must still be emitted
+            // so the client can replay it on the next turn.
+            let data = encrypted_reasoning_data(&details);
+            let item = state.response_reasoning.entry(index).or_default();
+            for detail in &details {
+                if detail.get("type").and_then(Value::as_str) == Some("anthropic.signature_delta")
+                    && let Some(signature) = detail.get("signature").and_then(Value::as_str)
+                {
+                    item.anthropic_signature
+                        .get_or_insert_default()
+                        .push_str(signature);
+                }
+            }
+            match reasoning_details_item_id(&details) {
+                Some(id) if item.started && item.item_id.as_deref() != Some(id.as_str()) => {
+                    // The item already opened under another id; the payload would fail
+                    // verification under it, so drop the payload rather than poison the replay.
+                    tracing::warn!(
+                        item_id = %id,
+                        "encrypted reasoning arrived after its item opened under a different id; dropping payload"
+                    );
+                }
+                id => {
+                    if id.is_some() {
+                        item.item_id = id;
+                    }
+                    if data.is_some() {
+                        item.encrypted = data;
+                    }
+                }
+            }
+            // A summary that arrives before its item id would open the item under a synthesized
+            // id, and the encrypted payload that follows binds only to the provider's id. Hold
+            // the text until that id arrives, or until later output shows none is coming.
+            if !item.started && item.item_id.is_none() && summary_lacks_item_id(&details) {
+                item.pending_text.push_str(&text);
+                return ensure_responses_created(state);
+            }
+            let mut out = ensure_responses_reasoning_started(state, index);
+            if !text.is_empty() {
+                out.extend(encode_responses_reasoning_delta(state, index, text));
+            }
+            out
         }
-        LlmResponseChunk::ReasoningDetailsDelta { .. } => Vec::new(),
         LlmResponseChunk::ToolCallDelta {
             index,
             id,
@@ -282,48 +475,79 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
         ("response.completed", "completed")
     };
     let incomplete_details = is_truncated.then(|| json!({ "reason": "max_output_tokens" }));
-    let mut out = ensure_responses_created(state);
+    let mut out = open_held_reasoning(state, None);
+    out.extend(ensure_responses_created(state));
+    if state.stop_reason.as_deref() == Some("refusal") {
+        out.extend(ensure_responses_message_started(state));
+    }
+    let mut content = Vec::new();
     if state.response_text_started
         && let Some(output_index) = state.response_text_output_index
     {
+        let item_id = responses_item_id(state, "msg", output_index);
         out.push(json!({
-            "type": "response.content_part.done",
+            "type": "response.output_text.done",
+            "item_id": item_id,
             "output_index": output_index,
             "content_index": 0,
-            "part": {"type": "output_text", "text": state.response_text},
+            "text": state.response_text,
+            "logprobs": [],
         }));
         out.push(json!({
-            "type": "response.output_item.done",
+            "type": "response.content_part.done",
+            "item_id": item_id,
             "output_index": output_index,
-            "item": {
-                "type": "message",
-                "id": format!("msg_{output_index}"),
-                "role": "assistant",
-                "status": status,
-                "content": [{"type": "output_text", "text": state.response_text}],
-            },
+            "content_index": 0,
+            "part": {"type": "output_text", "text": state.response_text, "annotations": [], "logprobs": []},
         }));
+        content.push(json!({"type": "output_text", "text": state.response_text, "annotations": [], "logprobs": []}));
+    }
+    if state.stop_reason.as_deref() == Some("refusal") {
+        // Text was already emitted; this empty part retains only the refusal signal.
+        let refusal = "";
+        let output_index = state.response_text_output_index.unwrap_or(0);
+        let item_id = responses_item_id(state, "msg", output_index);
+        let content_index = content.len();
+        let part = json!({"type": "refusal", "refusal": refusal});
+        out.push(json!({
+            "type": "response.content_part.added",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "part": {"type": "refusal", "refusal": ""},
+        }));
+        out.push(json!({
+            "type": "response.refusal.delta",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "delta": refusal,
+        }));
+        out.push(json!({
+            "type": "response.refusal.done",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "refusal": refusal,
+        }));
+        out.push(json!({
+            "type": "response.content_part.done",
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "part": part,
+        }));
+        content.push(part);
     }
 
     let mut final_items: Vec<(usize, Value)> = Vec::new();
-    if state.response_reasoning_started
-        && let Some(output_index) = state.response_reasoning_output_index
-    {
-        out.push(json!({
-            "type": "response.reasoning_text.done",
-            "output_index": output_index,
-            "content_index": 0,
-            "text": state.response_reasoning_text,
-        }));
+    if let Some(output_index) = state.response_text_output_index {
         let item = json!({
-            "type": "reasoning",
-            "id": format!("rs_{output_index}"),
-            "status": "completed",
-            "content": [{
-                "type": "reasoning_text",
-                "text": state.response_reasoning_text,
-            }],
-            "summary": [],
+            "type": "message",
+            "id": responses_item_id(state, "msg", output_index),
+            "role": "assistant",
+            "status": status,
+            "content": content,
         });
         out.push(json!({
             "type": "response.output_item.done",
@@ -332,34 +556,77 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
         }));
         final_items.push((output_index, item));
     }
-    if state.response_text_started
-        && let Some(output_index) = state.response_text_output_index
-    {
-        final_items.push((
-            output_index,
-            json!({
-                "type": "message",
-                "id": format!("msg_{output_index}"),
-                "role": "assistant",
-                "status": status,
-                "content": [{"type": "output_text", "text": state.response_text}],
-            }),
-        ));
+    let mut reasoning_items: Vec<(usize, usize)> = state
+        .response_reasoning
+        .iter()
+        .filter(|(_, item)| item.started)
+        .filter_map(|(index, item)| item.output_index.map(|output| (*index, output)))
+        .collect();
+    reasoning_items.sort_by_key(|(_, output_index)| *output_index);
+    for (index, output_index) in reasoning_items {
+        // Encrypted-only reasoning streamed no text, so it gets no summary part; the item
+        // itself still closes so the client can replay its `encrypted_content`.
+        let item_id = responses_reasoning_item_id(state, index);
+        let reasoning = &state.response_reasoning[&index];
+        let mut summary = Vec::new();
+        if !reasoning.text.is_empty() {
+            out.push(json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "text": reasoning.text,
+            }));
+            out.push(json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": reasoning.text},
+            }));
+            summary.push(json!({
+                "type": "summary_text",
+                "text": reasoning.text,
+            }));
+        }
+        let mut item = json!({
+            "type": "reasoning",
+            "id": item_id,
+            "status": "completed",
+            "summary": summary,
+        });
+        if let Some(signature) = &reasoning.anthropic_signature {
+            item["encrypted_content"] =
+                Value::String(super::encode_anthropic_thinking(&reasoning.text, signature));
+        } else if let Some(encrypted) = &reasoning.encrypted {
+            item["encrypted_content"] = Value::String(encrypted.clone());
+        }
+        out.push(json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": item,
+        }));
+        final_items.push((output_index, item));
     }
-
     for tool in state.tool_states.values() {
         if !tool.started {
             continue;
         }
         let output_index = tool.response_output_index.unwrap_or(0);
+        let item_id = tool
+            .response_item_id
+            .clone()
+            .unwrap_or_else(|| responses_item_id(state, "fc", output_index));
         out.push(json!({
             "type": "response.function_call_arguments.done",
+            "item_id": item_id,
             "output_index": output_index,
+            "name": tool.name.clone().unwrap_or_default(),
             "arguments": tool.arguments,
         }));
         let item = json!({
             "type": "function_call",
-            "id": tool.response_item_id.clone().unwrap_or_else(|| format!("fc_{output_index}")),
+            "id": item_id,
             "call_id": tool.id.clone().unwrap_or_else(|| format!("call_{output_index}")),
             "name": tool.name.clone().unwrap_or_default(),
             "arguments": tool.arguments,
@@ -388,6 +655,78 @@ fn finish_responses_stream(state: &mut StreamTranslationState) -> Vec<Value> {
 }
 
 // Converts Responses function-call item creation into a neutral tool-call delta.
+// Decodes the reasoning a provider put on a reasoning output item itself: plaintext in
+// `content`, `summary`, or top-level `text`, and/or an opaque `encrypted_content`. Text that was
+// already decoded for this output index (from delta events or an earlier item event) is not
+// repeated, so `added`, `done`, and the final `response.completed` output can all be inspected
+// safely.
+fn decode_responses_reasoning_item(
+    item: &serde_json::Map<String, Value>,
+    index: usize,
+    state: &mut StreamTranslationState,
+) -> Vec<LlmResponseChunk> {
+    let mut out = Vec::new();
+    let has_encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|data| !data.is_empty());
+    // The provider's item id is known from the first `added` event, long before the encrypted
+    // payload arrives on `done`. Announce it so the encoder opens the item under that id;
+    // otherwise summary text opens it under a synthesized id the payload cannot verify against.
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        && !state.decoded_reasoning_ids.contains(&index)
+    {
+        state.decoded_reasoning_ids.insert(index);
+        if !has_encrypted {
+            out.push(LlmResponseChunk::ReasoningDetailsDelta {
+                index,
+                details: vec![json!({"type": "reasoning.encrypted", "id": id})],
+                text: String::new(),
+            });
+        }
+    }
+    let mut parts = Vec::new();
+    collect_responses_reasoning_text(item.get("content"), &mut parts);
+    collect_responses_reasoning_text(item.get("summary"), &mut parts);
+    collect_responses_reasoning_text(item.get("text"), &mut parts);
+    let text = parts.join("\n");
+    let already = state
+        .decoded_reasoning
+        .get(&index)
+        .map(String::as_str)
+        .unwrap_or("");
+    if !text.is_empty() && already.is_empty() {
+        state.decoded_reasoning.insert(index, text.clone());
+        out.push(LlmResponseChunk::ReasoningDelta { index, text });
+    }
+    if let Some(data) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+        && !state.decoded_reasoning_encrypted.contains(&index)
+    {
+        state.decoded_reasoning_encrypted.insert(index);
+        // The payload only verifies under the id it was issued with, so carry that id along.
+        let mut detail = json!({"type": "reasoning.encrypted", "data": data});
+        if let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            detail["id"] = Value::String(id.to_string());
+        }
+        out.push(LlmResponseChunk::ReasoningDetailsDelta {
+            index,
+            details: vec![detail],
+            text: String::new(),
+        });
+    }
+    out
+}
+
 fn decode_responses_output_item_added(
     event: &Value,
     state: &mut StreamTranslationState,
@@ -395,42 +734,49 @@ fn decode_responses_output_item_added(
     let Some(item) = event.get("item").and_then(Value::as_object) else {
         return Vec::new();
     };
-    if item.get("type").and_then(Value::as_str) != Some("function_call") {
-        return Vec::new();
-    }
     let index = event
         .get("output_index")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    let arguments_delta = item
-        .get("arguments")
-        .and_then(Value::as_str)
-        .filter(|arguments| !arguments.is_empty())
-        .map(ToOwned::to_owned);
+    if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+        return decode_responses_reasoning_item(item, index, state);
+    }
+    let item_type = item.get("type").and_then(Value::as_str);
+    if item_type != Some("function_call") && item_type != Some("custom_tool_call") {
+        return Vec::new();
+    }
+    state.decoded_tool_call = true;
+    let id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str);
+    let name = item.get("name").and_then(Value::as_str);
+    let tool = state.tool_states.entry(index).or_default();
+    tool.has_decoded_identity |=
+        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+    let custom = item_type == Some("custom_tool_call");
+    tool.decoded_custom_call |= custom;
+    // A freeform call's `input` becomes the single `input` argument; it is only complete on
+    // the done event, so nothing is emitted for it here beyond id and name.
+    let arguments_delta = if custom {
+        None
+    } else {
+        item.get("arguments")
+            .and_then(Value::as_str)
+            .filter(|arguments| !arguments.is_empty())
+            .map(ToOwned::to_owned)
+    };
     if let Some(arguments) = arguments_delta.as_deref() {
-        state
-            .tool_states
-            .entry(index)
-            .or_default()
-            .decoded_arguments
-            .push_str(arguments);
+        tool.decoded_arguments.push_str(arguments);
     }
     vec![LlmResponseChunk::ToolCallDelta {
         index,
-        id: item
-            .get("call_id")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        name: item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        id: id.map(ToOwned::to_owned),
+        name: name.map(ToOwned::to_owned),
         arguments_delta,
     }]
 }
 
-// Emits a final tool-call argument delta when Responses only supplies arguments at item end.
 fn decode_responses_output_item_done(
     event: &Value,
     state: &mut StreamTranslationState,
@@ -438,37 +784,142 @@ fn decode_responses_output_item_done(
     let Some(item) = event.get("item").and_then(Value::as_object) else {
         return Vec::new();
     };
-    if item.get("type").and_then(Value::as_str) != Some("function_call") {
-        return Vec::new();
-    }
     let index = event
         .get("output_index")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    let arguments = item.get("arguments").and_then(Value::as_str);
-    if let Some(arguments) = arguments {
-        // Compared against what THIS decoder has seen. Reading the encoder's
-        // `arguments` instead only deduplicates when a single state performs
-        // both halves of the translation, and silently duplicates when a
-        // caller buffers the stream with its own state.
-        let tool = state.tool_states.entry(index).or_default();
-        if !arguments.is_empty() && arguments != tool.decoded_arguments {
-            tool.decoded_arguments.push_str(arguments);
-            return vec![LlmResponseChunk::ToolCallDelta {
-                index,
-                id: None,
-                name: None,
-                arguments_delta: Some(arguments.to_string()),
-            }];
+    decode_responses_completed_item(item, index, state)
+}
+
+fn decode_responses_completed_item(
+    item: &serde_json::Map<String, Value>,
+    index: usize,
+    state: &mut StreamTranslationState,
+) -> Vec<LlmResponseChunk> {
+    if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+        return decode_responses_reasoning_item(item, index, state);
+    }
+    let item_type = item.get("type").and_then(Value::as_str);
+    if item_type == Some("message") {
+        let mut out = Vec::new();
+        if let Some(content) = item.get("content").and_then(Value::as_array) {
+            for (content_index, part) in content.iter().enumerate() {
+                let text = match part.get("type").and_then(Value::as_str) {
+                    Some("output_text") => part.get("text"),
+                    Some("refusal") => {
+                        if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                            out.extend(decode_responses_refusal(state, index, content_index, text));
+                            if matches!(out.last(), Some(LlmResponseChunk::DecodeError { .. })) {
+                                return out;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(text) = text.and_then(Value::as_str) {
+                    let decoded = state
+                        .decoded_response_text
+                        .entry(index)
+                        .or_default()
+                        .entry(content_index)
+                        .or_default();
+                    match snapshot_suffix(decoded, text) {
+                        Ok(Some(text)) => out.push(LlmResponseChunk::TextDelta { index, text }),
+                        Ok(None) => {}
+                        Err(error) => return vec![error],
+                    }
+                }
+            }
         }
+        return out;
+    }
+    if item_type != Some("function_call") && item_type != Some("custom_tool_call") {
+        return Vec::new();
+    }
+    state.decoded_tool_call = true;
+    let custom_arguments = (item_type == Some("custom_tool_call")).then(|| {
+        json!({
+            crate::codex_custom_tools::INPUT_ARGUMENT:
+                item.get("input").and_then(Value::as_str).unwrap_or_default()
+        })
+        .to_string()
+    });
+    let arguments = custom_arguments
+        .as_deref()
+        .or_else(|| item.get("arguments").and_then(Value::as_str));
+    let tool = state.tool_states.entry(index).or_default();
+    let arguments_delta =
+        match arguments.map(|arguments| snapshot_suffix(&mut tool.decoded_arguments, arguments)) {
+            Some(Ok(delta)) => delta,
+            Some(Err(error)) => return vec![error],
+            None => None,
+        };
+    let id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str);
+    let name = item.get("name").and_then(Value::as_str);
+    let needs_identity = !tool.has_decoded_identity;
+    tool.has_decoded_identity |=
+        id.is_some_and(|id| !id.is_empty()) && name.is_some_and(|name| !name.is_empty());
+    if needs_identity || arguments_delta.is_some() {
+        return vec![LlmResponseChunk::ToolCallDelta {
+            index,
+            id: id.filter(|_| needs_identity).map(ToOwned::to_owned),
+            name: name.filter(|_| needs_identity).map(ToOwned::to_owned),
+            arguments_delta,
+        }];
     }
     Vec::new()
+}
+
+fn decode_responses_refusal(
+    state: &mut StreamTranslationState,
+    index: usize,
+    content_index: usize,
+    text: &str,
+) -> Vec<LlmResponseChunk> {
+    state.stop_reason = Some("refusal".to_string());
+    let decoded = state
+        .decoded_response_text
+        .entry(index)
+        .or_default()
+        .entry(content_index)
+        .or_default();
+    match snapshot_suffix(decoded, text) {
+        Ok(Some(text)) => vec![LlmResponseChunk::TextDelta { index, text }],
+        Ok(None) => Vec::new(),
+        Err(error) => vec![error],
+    }
+}
+
+// A snapshot may extend streamed content, but cannot retract content already sent. A
+// conflict is invalid provider data, so it is a `DecodeError`.
+fn snapshot_suffix(
+    decoded: &mut String,
+    snapshot: &str,
+) -> Result<Option<String>, LlmResponseChunk> {
+    let Some(suffix) = snapshot.strip_prefix(decoded.as_str()) else {
+        return Err(LlmResponseChunk::DecodeError {
+            message: "Responses snapshot conflicts with streamed content".to_string(),
+        });
+    };
+    if suffix.is_empty() {
+        return Ok(None);
+    }
+    decoded.push_str(suffix);
+    Ok(Some(suffix.to_owned()))
 }
 
 // Emits the initial Responses created event once per stream.
 fn ensure_responses_created(state: &mut StreamTranslationState) -> Vec<Value> {
     if state.response_created {
         return Vec::new();
+    }
+    // A provider ID learned later must not change an already published response or item ID.
+    if state.target_message_id.is_none() {
+        state.target_message_id = Some(responses_id(state));
     }
     state.response_created = true;
     vec![json!({
@@ -503,7 +954,7 @@ fn responses_stream_response(
         tool_choice: "auto",
         tools: Vec::new(),
         top_p: None,
-        usage: responses_usage_value(&state.usage),
+        usage: encode_responses_usage(&state.usage),
     }
 }
 
@@ -521,11 +972,11 @@ fn add_sequence_numbers(state: &mut StreamTranslationState, mut events: Vec<Valu
     events
 }
 
-// Accumulates assistant text and emits Responses text delta events.
-fn encode_responses_text_delta(state: &mut StreamTranslationState, text: String) -> Vec<Value> {
-    let mut out = ensure_responses_created(state);
-    if !state.response_text_started {
-        state.response_text_started = true;
+// Text and refusal parts share one assistant message output item.
+fn ensure_responses_message_started(state: &mut StreamTranslationState) -> Vec<Value> {
+    let mut out = open_held_reasoning(state, None);
+    out.extend(ensure_responses_created(state));
+    if state.response_text_output_index.is_none() {
         let output_index = state.next_response_output_index;
         state.next_response_output_index += 1;
         state.response_text_output_index = Some(output_index);
@@ -534,25 +985,171 @@ fn encode_responses_text_delta(state: &mut StreamTranslationState, text: String)
             "output_index": output_index,
             "item": {
                 "type": "message",
-                "id": format!("msg_{output_index}"),
+                "id": responses_item_id(state, "msg", output_index),
                 "role": "assistant",
                 "status": "in_progress",
                 "content": [],
             },
         }));
+    }
+    out
+}
+
+// Accumulates assistant text and emits Responses text delta events.
+fn encode_responses_text_delta(state: &mut StreamTranslationState, text: String) -> Vec<Value> {
+    let mut out = ensure_responses_message_started(state);
+    if !state.response_text_started {
+        state.response_text_started = true;
+        let output_index = state.response_text_output_index.unwrap_or(0);
         out.push(json!({
             "type": "response.content_part.added",
+            "item_id": responses_item_id(state, "msg", output_index),
             "output_index": output_index,
             "content_index": 0,
-            "part": {"type": "output_text", "text": ""},
+            "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []},
         }));
     }
     state.response_text.push_str(&text);
     out.push(json!({
         "type": "response.output_text.delta",
+        "item_id": responses_item_id(state, "msg", state.response_text_output_index.unwrap_or(0)),
         "output_index": state.response_text_output_index.unwrap_or(0),
         "content_index": 0,
         "delta": text,
+        "logprobs": [],
+    }));
+    out
+}
+
+// The provider item id named by a delta's reasoning details. The encrypted payload's id wins
+// because a replay verifies against it; a summary or text detail names the same item when it
+// arrives first.
+fn reasoning_details_item_id(details: &[Value]) -> Option<String> {
+    encrypted_reasoning_item_id(details).or_else(|| {
+        details
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|detail| {
+                matches!(
+                    detail.get("type").and_then(Value::as_str),
+                    Some("reasoning.summary" | "reasoning.text")
+                )
+            })
+            .find_map(|detail| {
+                detail
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+            })
+            .map(ToOwned::to_owned)
+    })
+}
+
+// True when a `reasoning.summary` detail arrived without the id of the item it belongs to.
+fn summary_lacks_item_id(details: &[Value]) -> bool {
+    details.iter().filter_map(Value::as_object).any(|detail| {
+        detail.get("type").and_then(Value::as_str) == Some("reasoning.summary")
+            && detail
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+    })
+}
+
+// Opens every reasoning item still holding summary text, under a synthesized id. Output that
+// is about to open another item proves no provider id is coming for them, and they must keep
+// their place ahead of it. When that output is itself a reasoning item, `before` limits the
+// flush to held items at earlier indices; the item's own later details can still name its id.
+fn open_held_reasoning(state: &mut StreamTranslationState, before: Option<usize>) -> Vec<Value> {
+    let held: Vec<usize> = state
+        .response_reasoning
+        .iter()
+        .filter(|(index, item)| {
+            before.is_none_or(|bound| **index < bound)
+                && !item.started
+                && !item.pending_text.is_empty()
+        })
+        .map(|(index, _)| *index)
+        .collect();
+    let mut out = Vec::new();
+    for index in held {
+        out.extend(ensure_responses_reasoning_started(state, index));
+    }
+    out
+}
+
+// The id of the reasoning item encoded for a source index: the provider's own id when a
+// reasoning detail named one, else synthesized from the emitted output index.
+fn responses_reasoning_item_id(state: &StreamTranslationState, index: usize) -> String {
+    let item = state.response_reasoning.get(&index);
+    item.and_then(|item| item.item_id.clone())
+        .unwrap_or_else(|| {
+            let output_index = item.and_then(|item| item.output_index).unwrap_or(0);
+            responses_item_id(state, "rs", output_index)
+        })
+}
+
+// Opens the Responses reasoning output item for a source index once, emitting its `added` events.
+fn ensure_responses_reasoning_started(
+    state: &mut StreamTranslationState,
+    index: usize,
+) -> Vec<Value> {
+    let mut out = ensure_responses_created(state);
+    if state
+        .response_reasoning
+        .get(&index)
+        .is_some_and(|item| item.started)
+    {
+        return out;
+    }
+    // Held summaries of earlier items open first, so they keep their place in the output.
+    out.extend(open_held_reasoning(state, Some(index)));
+    let output_index = state.next_response_output_index;
+    state.next_response_output_index += 1;
+    let item = state.response_reasoning.entry(index).or_default();
+    item.started = true;
+    item.output_index = Some(output_index);
+    let pending = std::mem::take(&mut item.pending_text);
+    let item_id = responses_reasoning_item_id(state, index);
+    // Standard Responses shape: reasoning text lives in `summary` as `summary_text`
+    // parts. Clients such as Codex record reasoning items only in this shape.
+    out.push(json!({
+        "type": "response.output_item.added",
+        "output_index": output_index,
+        "item": {
+            "type": "reasoning",
+            "id": item_id,
+            "status": "in_progress",
+            "summary": [],
+        },
+    }));
+    // Summary text held for the item's id streams now, under the id it opened with.
+    if !pending.is_empty() {
+        out.extend(encode_responses_reasoning_delta(state, index, pending));
+    }
+    out
+}
+
+// Opens the item's single summary part the first time text streams for it. Encrypted-only
+// reasoning never streams text, so it never opens a part; the item closes with an empty
+// `summary`, matching what `finish_responses_stream` emits for it.
+fn ensure_responses_reasoning_summary_started(
+    state: &mut StreamTranslationState,
+    index: usize,
+) -> Vec<Value> {
+    let mut out = ensure_responses_reasoning_started(state, index);
+    let item_id = responses_reasoning_item_id(state, index);
+    let item = state.response_reasoning.entry(index).or_default();
+    if item.summary_started {
+        return out;
+    }
+    item.summary_started = true;
+    out.push(json!({
+        "type": "response.reasoning_summary_part.added",
+        "item_id": item_id,
+        "output_index": item.output_index.unwrap_or(0),
+        "summary_index": 0,
+        "part": {"type": "summary_text", "text": ""},
     }));
     out
 }
@@ -560,37 +1157,30 @@ fn encode_responses_text_delta(state: &mut StreamTranslationState, text: String)
 // Accumulates reasoning text and emits Responses reasoning events.
 fn encode_responses_reasoning_delta(
     state: &mut StreamTranslationState,
+    index: usize,
     text: String,
 ) -> Vec<Value> {
-    let mut out = ensure_responses_created(state);
-    if !state.response_reasoning_started {
-        state.response_reasoning_started = true;
-        let output_index = state.next_response_output_index;
-        state.next_response_output_index += 1;
-        state.response_reasoning_output_index = Some(output_index);
-        out.push(json!({
-            "type": "response.output_item.added",
-            "output_index": output_index,
-            "item": {
-                "type": "reasoning",
-                "id": format!("rs_{output_index}"),
-                "status": "in_progress",
-                "content": [],
-                "summary": [],
-            },
-        }));
-        out.push(json!({
-            "type": "response.reasoning_text.added",
-            "output_index": output_index,
-            "content_index": 0,
-            "text": "",
-        }));
+    // Text for an item still waiting on its id joins the held summary.
+    if let Some(item) = state.response_reasoning.get_mut(&index)
+        && !item.started
+        && !item.pending_text.is_empty()
+    {
+        item.pending_text.push_str(&text);
+        return Vec::new();
     }
-    state.response_reasoning_text.push_str(&text);
+    // An empty delta carries nothing to show and must not open a part that would never close.
+    if text.is_empty() {
+        return ensure_responses_reasoning_started(state, index);
+    }
+    let mut out = ensure_responses_reasoning_summary_started(state, index);
+    let item = state.response_reasoning.entry(index).or_default();
+    item.text.push_str(&text);
+    let output_index = item.output_index.unwrap_or(0);
     out.push(json!({
-        "type": "response.reasoning_text.delta",
-        "output_index": state.response_reasoning_output_index.unwrap_or(0),
-        "content_index": 0,
+        "type": "response.reasoning_summary_text.delta",
+        "item_id": responses_reasoning_item_id(state, index),
+        "output_index": output_index,
+        "summary_index": 0,
         "delta": text,
     }));
     out
@@ -605,6 +1195,7 @@ fn encode_responses_tool_delta(
     arguments_delta: Option<String>,
 ) -> Vec<Value> {
     let mut out = ensure_responses_created(state);
+    let resp_id = responses_id(state);
     let tool = state.tool_states.entry(index).or_default();
     if id.is_some() {
         tool.id = id;
@@ -621,17 +1212,20 @@ fn encode_responses_tool_delta(
         let Some(name) = tool.name.clone() else {
             return out;
         };
+        // The call opens its item next; held reasoning opens first to keep its place.
+        out.extend(open_held_reasoning(state, None));
         let output_index = state.next_response_output_index;
         state.next_response_output_index += 1;
+        let tool = state.tool_states.entry(index).or_default();
         tool.response_output_index = Some(output_index);
-        tool.response_item_id = Some(format!("fc_{output_index}"));
+        tool.response_item_id = Some(responses_item_id_from(&resp_id, "fc", output_index));
         tool.started = true;
         out.push(json!({
             "type": "response.output_item.added",
             "output_index": output_index,
             "item": {
                 "type": "function_call",
-                "id": tool.response_item_id.clone().unwrap_or_else(|| format!("fc_{output_index}")),
+                "id": tool.response_item_id.clone().unwrap_or_else(|| responses_item_id_from(&resp_id, "fc", output_index)),
                 "call_id": tool.id.clone().unwrap_or_else(|| format!("call_{index}")),
                 "name": name,
                 "arguments": "",
@@ -641,6 +1235,7 @@ fn encode_responses_tool_delta(
         if !tool.pending_arguments.is_empty() {
             out.push(json!({
                 "type": "response.function_call_arguments.delta",
+                "item_id": tool.response_item_id,
                 "output_index": output_index,
                 "delta": tool.pending_arguments,
             }));
@@ -654,12 +1249,32 @@ fn encode_responses_tool_delta(
     {
         out.push(json!({
             "type": "response.function_call_arguments.delta",
+            "item_id": tool.response_item_id,
             "output_index": output_index,
             "delta": tool.pending_arguments,
         }));
         tool.pending_arguments.clear();
     }
     out
+}
+
+// Both completed and token-limited Responses events can carry final usage and provider cost.
+fn decode_terminal_usage(
+    state: &mut StreamTranslationState,
+    event: &Value,
+    out: &mut Vec<LlmResponseChunk>,
+) {
+    if let Some(usage) = event
+        .get("response")
+        .and_then(Value::as_object)
+        .and_then(|response| response.get("usage"))
+        .and_then(Value::as_object)
+    {
+        let usage = responses_usage(usage);
+        state.usage = usage.clone();
+        state.saw_backend_usage = true;
+        out.push(LlmResponseChunk::Usage(usage));
+    }
 }
 
 // Normalizes OpenAI Responses token usage fields.
@@ -669,19 +1284,31 @@ fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
         .get("input_tokens_details")
         .and_then(|details| details.get("cached_tokens"))
         .and_then(Value::as_u64);
-    let input_tokens = aggregate_input_tokens
-        .map(|tokens| tokens.saturating_sub(cached_input_tokens.unwrap_or(0)));
+    let cache_creation_input_tokens = usage
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64);
+    let input_tokens = aggregate_input_tokens.map(|tokens| {
+        tokens
+            .saturating_sub(cached_input_tokens.unwrap_or(0))
+            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
+    });
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
     Usage {
+        provider_cost: crate::codecs::common::provider_cost(usage),
+        cost_details: crate::codecs::common::cost_details(usage),
         input_tokens,
-        cache: Usage::cache_details(cached_input_tokens, None),
+        cache: crate::codecs::common::cache_usage_details(
+            usage,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+        ),
         output_tokens,
         total_tokens: usage
             .get("total_tokens")
             .and_then(Value::as_u64)
             .or_else(|| Some(aggregate_input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0))),
         // See the buffered Responses decoder: no cost field in this shape.
-        cost: None,
         reasoning_tokens: usage
             .get("output_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
@@ -694,32 +1321,77 @@ fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
     }
 }
 
-// Builds OpenAI Responses usage payloads from normalized usage.
-fn responses_usage_value(usage: &Usage) -> Value {
-    let input_tokens = usage.input_tokens.unwrap_or(0)
-        + usage.cached_input_tokens().unwrap_or(0)
-        + usage.cache_creation_input_tokens().unwrap_or(0);
-    // Both detail objects are always present, for the same reason as the buffered encoder: the
-    // Responses schema types them as required, so a missing breakdown serializes as zero.
-    json!({
-        "input_tokens": input_tokens,
-        "output_tokens": usage.output_tokens.unwrap_or(0),
-        "total_tokens": usage.total_tokens.unwrap_or_else(|| {
-            input_tokens + usage.output_tokens.unwrap_or(0)
-        }),
-        "input_tokens_details": {"cached_tokens": usage.cached_input_tokens().unwrap_or(0)},
-        "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens.unwrap_or(0)},
+// Longest response-id discriminator embedded verbatim in a synthesized item id. OpenAI rejects
+// item ids over 64 characters, and some upstreams issue response ids several hundred characters
+// long, so anything longer is replaced by a fixed-width digest.
+const ITEM_ID_DISCRIMINATOR_CHARS: usize = 40;
+
+// Builds a synthesized output-item id that is unique across responses. Clients replay the
+// whole conversation, so ids must not repeat from one turn to the next; the response id is
+// unique per upstream call and is used as the discriminator.
+fn responses_item_id(state: &StreamTranslationState, prefix: &str, output_index: usize) -> String {
+    responses_item_id_from(&responses_id(state), prefix, output_index)
+}
+
+// Same as [`responses_item_id`], for callers that already hold the response id and cannot
+// borrow `state` again (for example while a `tool_states` entry is borrowed mutably).
+fn responses_item_id_from(resp_id: &str, prefix: &str, output_index: usize) -> String {
+    let resp = resp_id.strip_prefix("resp_").unwrap_or(resp_id);
+    if resp.chars().count() <= ITEM_ID_DISCRIMINATOR_CHARS {
+        format!("{prefix}_{resp}_{output_index}")
+    } else {
+        format!("{prefix}_{:016x}_{output_index}", fnv1a_64(resp))
+    }
+}
+
+// FNV-1a over the UTF-8 bytes: a stable, dependency-free 64-bit digest. Uniqueness across the
+// handful of responses in one conversation is all that is required of it.
+fn fnv1a_64(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
 
-// Converts any upstream message ID into a Responses-looking response ID.
+// Keep the response ID aligned with buffered responses and stored conversation history.
 fn responses_id(state: &StreamTranslationState) -> String {
-    let Some(id) = target_message_id_or_source_message_id(state) else {
-        return "resp_switchyard".to_string();
-    };
-    if id.starts_with("resp_") {
-        id.to_string()
-    } else {
-        format!("resp_{id}")
+    target_message_id_or_source_message_id(state)
+        .unwrap_or("resp_switchyard")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_stream_completion() {
+        let codec = OpenAiResponsesStreamCodec;
+        assert!(codec.sse_done_is_terminal());
+        for kind in [
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+        ] {
+            assert!(codec.is_terminal_event(&json!({"type": kind})));
+            assert!(codec.is_terminal_event(&json!({"event": kind})));
+        }
+        assert!(!codec.is_terminal_event(&json!({"type": "response.created"})));
+    }
+
+    #[test]
+    fn responses_replay_stamps_the_served_model_inside_response() {
+        let mut event = json!({
+            "type": "response.created",
+            "response": {
+                "id": "resp_1",
+                "model": "provider/model",
+                "provider_extension": true,
+            },
+        });
+
+        OpenAiResponsesStreamCodec.stamp_streamed_response_model(&mut event, "served/model");
+
+        assert_eq!(event["response"]["model"], "served/model");
+        assert_eq!(event["response"]["provider_extension"], true);
     }
 }

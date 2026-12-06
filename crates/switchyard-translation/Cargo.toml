@@ -17,6 +17,7 @@ keywords = ["llm", "translation", "openai", "anthropic"]
 publish = ["crates-io"]
 
 [dependencies]
+http.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +25,7 @@ switchyard-protocol.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 async-stream.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 pretty_assertions = "1"

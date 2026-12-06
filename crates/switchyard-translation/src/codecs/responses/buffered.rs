@@ -3,14 +3,22 @@
 
 //! Buffered codec for OpenAI Responses request and response JSON.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
+use switchyard_protocol::MAX_IR_TEMPERATURE;
 
+use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
-    is_known_role_name, provider_extensions, reasoning_text_from_blocks, text_from_blocks,
+    collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
+    is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
+    scale_temperature, text_from_blocks,
+};
+use crate::codecs::media::{
+    ImagePayload, file_payload, file_source_text, image_part, image_payload, image_source_text,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
+use crate::codecs::structured_output::{decode_openai_schema_enforcement, encode_openai_format};
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
@@ -18,15 +26,15 @@ use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::{
-    AggLlmResponse, ContentBlock, InstructionBlock, LlmRequest, MediaSource, Message, OutputParams,
-    ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams, StopReason,
-    ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
+    AggLlmResponse, ContentBlock, FileSource, ImageSource, LlmRequest, MediaSource, Message,
+    OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role, SamplingParams,
+    StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
 };
 use crate::policy::{DeterministicIdPolicy, TranslationPolicy};
 use crate::util::{
     capture_request_preservation, capture_response_preservation, embed_preservation,
-    exact_preserved_request, exact_preserved_response, json_string, push_lossy, stable_id,
-    string_value, validate_request_capabilities,
+    exact_preserved_request, exact_preserved_response, is_responses_native_input_item, json_string,
+    push_lossy, stable_id, string_value, validate_request_capabilities,
 };
 
 /// Format codec for OpenAI Responses payloads.
@@ -40,6 +48,7 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn decode_request(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedRequest> {
         let body = crate::util::object(body, "$")?;
         let mut diagnostics = Vec::new();
+        let response_format = decode_responses_text_format(body.get("text"));
         let mut request = LlmRequest {
             model: body
                 .get("model")
@@ -48,7 +57,8 @@ impl FormatCodec for OpenAiResponsesCodec {
                 .map(ToOwned::to_owned),
             output: OutputParams {
                 max_output_tokens: body.get("max_output_tokens").and_then(Value::as_u64),
-                response_format: decode_responses_text_format(body.get("text")),
+                is_schema_enforced: decode_openai_schema_enforcement(response_format.as_ref()),
+                response_format,
             },
             reasoning: ReasoningParams {
                 effort: body
@@ -60,7 +70,10 @@ impl FormatCodec for OpenAiResponsesCodec {
                 raw: body.get("reasoning").cloned(),
             },
             sampling: SamplingParams {
-                temperature: body.get("temperature").and_then(Value::as_f64),
+                temperature: body
+                    .get("temperature")
+                    .and_then(Value::as_f64)
+                    .map(|value| scale_temperature(value, MAX_TEMPERATURE, MAX_IR_TEMPERATURE)),
                 top_p: body.get("top_p").and_then(Value::as_f64),
                 top_k: None,
             },
@@ -82,15 +95,51 @@ impl FormatCodec for OpenAiResponsesCodec {
                 }],
             });
         }
-        let (messages, instructions) = decode_responses_input(
+        // With `previous_response_id`, the provider holds the earlier turns, so a tool output
+        // may answer a call that is not in this body.
+        let stored_state = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let mut custom_call_outputs = Vec::new();
+        request.messages = decode_responses_input(
             body.get("input").unwrap_or(&Value::String(String::new())),
+            stored_state,
+            &mut custom_call_outputs,
             &mut diagnostics,
             policy,
         )?;
-        request.messages = messages;
-        request.instructions.extend(instructions);
         let mut tool_namespaces = Map::new();
-        request.tools = decode_responses_tools(body.get("tools"), &mut tool_namespaces);
+        let mut custom_tools = Map::new();
+        request.tools =
+            decode_responses_tools(body.get("tools"), &mut tool_namespaces, &mut custom_tools)
+                .into_iter()
+                .map(Tool::from)
+                .collect();
+        // Responses-lite clients (Codex with a GPT-5 model) carry the tool definitions inside
+        // `input` as an `additional_tools` developer item instead of top-level `tools`. Those
+        // definitions are the request's tools; the item itself is kept verbatim so the request
+        // can be re-emitted in the shape the client used.
+        let mut additional_tools = Vec::new();
+        if let Some(items) = body.get("input").and_then(Value::as_array) {
+            for item in items {
+                if let Some(item) = item.as_object()
+                    && item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                    && let Some(tools) = item.get("tools").and_then(Value::as_array)
+                {
+                    request.tools.extend(
+                        decode_responses_tools(
+                            Some(&Value::Array(tools.clone())),
+                            &mut tool_namespaces,
+                            &mut custom_tools,
+                        )
+                        .into_iter()
+                        .map(Tool::from),
+                    );
+                    additional_tools.extend(tools.iter().cloned());
+                }
+            }
+        }
         request.tool_choice = body
             .get("tool_choice")
             .and_then(decode_responses_tool_choice);
@@ -111,6 +160,15 @@ impl FormatCodec for OpenAiResponsesCodec {
             ],
         );
         crate::codex_namespaces::attach_tool_namespaces(&mut request.extensions, tool_namespaces);
+        crate::codex_custom_tools::attach_custom_tools(&mut request.extensions, custom_tools);
+        crate::codex_custom_tools::attach_custom_call_outputs(
+            &mut request.extensions,
+            custom_call_outputs,
+        );
+        crate::codex_custom_tools::attach_additional_tools(
+            &mut request.extensions,
+            additional_tools,
+        );
         Ok(DecodedRequest {
             request,
             diagnostics,
@@ -120,10 +178,10 @@ impl FormatCodec for OpenAiResponsesCodec {
     fn encode_request(
         &self,
         request: &LlmRequest,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedRequest> {
         if let Some(body) =
-            exact_preserved_request(&request.preservation, WireFormat::OpenAiResponses, _policy)
+            exact_preserved_request(&request.preservation, WireFormat::OpenAiResponses, policy)
         {
             return Ok(EncodedRequest {
                 body,
@@ -131,7 +189,7 @@ impl FormatCodec for OpenAiResponsesCodec {
             });
         }
         let mut diagnostics = Vec::new();
-        validate_request_capabilities(request, &mut diagnostics, _policy)?;
+        validate_request_capabilities(request, &mut diagnostics, policy)?;
         let mut body = Map::new();
         if let Some(model) = &request.model {
             body.insert("model".to_string(), Value::String(model.clone()));
@@ -154,23 +212,41 @@ impl FormatCodec for OpenAiResponsesCodec {
             encode_responses_input(
                 &request.messages,
                 &mut diagnostics,
-                _policy,
+                policy,
                 crate::codex_namespaces::tool_namespaces(&request.extensions),
+                &crate::codex_custom_tools::custom_tool_names(&request.extensions),
+                crate::codex_custom_tools::custom_call_outputs(&request.extensions),
             )?,
         );
-        if !request.tools.is_empty() {
+        if let Some(additional) = crate::codex_custom_tools::additional_tools(&request.extensions) {
+            // A Responses-lite request carried its tools inside `input`; give them back the same
+            // way, verbatim, and leave top-level `tools` absent as the client did.
+            let item = json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": additional,
+            });
+            match body.get_mut("input") {
+                Some(Value::Array(input)) => input.insert(0, item),
+                _ => body
+                    .insert("input".to_string(), Value::Array(vec![item]))
+                    .map_or((), |_| ()),
+            }
+        } else if !request.tools.is_empty() {
             body.insert(
                 "tools".to_string(),
                 encode_responses_tools(
                     &request.tools,
                     crate::codex_namespaces::tool_namespaces(&request.extensions),
-                ),
+                    crate::codex_custom_tools::custom_tools(&request.extensions),
+                )?,
             );
         }
         if let Some(choice) = &request.tool_choice
             && let Some(choice) = encode_responses_tool_choice(
                 choice,
                 crate::codex_namespaces::tool_namespaces(&request.extensions),
+                crate::codex_custom_tools::custom_tools(&request.extensions),
             )
         {
             body.insert("tool_choice".to_string(), choice);
@@ -178,16 +254,46 @@ impl FormatCodec for OpenAiResponsesCodec {
         if let Some(max_output_tokens) = request.output.max_output_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_output_tokens));
         }
-        if let Some(response_format) = &request.output.response_format {
+        if let Some(response_format) =
+            encode_openai_format(&request.output, &mut diagnostics, policy)?
+        {
             body.insert(
                 "text".to_string(),
-                json!({"format": encode_responses_text_format(response_format)}),
+                json!({"format": encode_responses_text_format(&response_format)}),
             );
         }
+        // An Anthropic request's raw reasoning is its `thinking` object, which Responses
+        // does not accept. Keep only whether thinking is disabled.
+        let mut reasoning = if is_anthropic_request(request) {
+            let mut reasoning = Map::new();
+            if request
+                .reasoning
+                .raw
+                .as_ref()
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                == Some("disabled")
+            {
+                reasoning.insert("effort".to_string(), json!("none"));
+            }
+            reasoning
+        } else {
+            request
+                .reasoning
+                .raw
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        };
         if let Some(effort) = &request.reasoning.effort {
-            body.insert("reasoning".to_string(), json!({"effort": effort}));
+            reasoning.insert("effort".to_string(), json!(effort));
+        }
+        if !reasoning.is_empty() {
+            body.insert("reasoning".to_string(), Value::Object(reasoning));
         }
         if let Some(value) = request.sampling.temperature {
+            let value = scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
             body.insert("temperature".to_string(), json!(value));
         }
         if let Some(value) = request.sampling.top_p {
@@ -198,53 +304,88 @@ impl FormatCodec for OpenAiResponsesCodec {
         }
         copy_responses_request_extensions(&mut body, &request.extensions.fields);
 
-        let body = embed_preservation(Value::Object(body), &request.preservation, _policy);
+        let body = embed_preservation(Value::Object(body), &request.preservation, policy);
         Ok(EncodedRequest { body, diagnostics })
     }
 
     fn decode_response(&self, body: &Value, policy: &TranslationPolicy) -> Result<DecodedResponse> {
         let body = crate::util::object(body, "$")?;
+        // Providers can return HTTP 200 when generation fails. Check `status`
+        // before treating an empty `output` as a completed turn.
+        if body.get("status").and_then(Value::as_str) == Some("failed") {
+            return Err(TranslationError::UpstreamFailure {
+                error: body
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({ "message": "provider reported status \"failed\" without error details" })
+                    }),
+            });
+        }
         let mut diagnostics = Vec::new();
         let mut content = Vec::new();
         let mut role = Role::Assistant;
         let mut stop_reason = None;
         let mut has_output = false;
+        let mut url_citations = Vec::new();
+        let mut text_offset = 0;
         if let Some(items) = body.get("output").and_then(Value::as_array) {
             for item in items {
                 if let Some(output) = decode_responses_output_item(item, &mut diagnostics, policy)?
                 {
                     has_output = true;
                     role = output.role;
+                    for mut citation in output.url_citations {
+                        citation.start_index += text_offset;
+                        citation.end_index += text_offset;
+                        url_citations.push(citation);
+                    }
+                    text_offset += output
+                        .content
+                        .iter()
+                        .map(|block| match block {
+                            ContentBlock::Text { text } | ContentBlock::Refusal { text } => {
+                                text.chars().count()
+                            }
+                            _ => 0,
+                        })
+                        .sum::<usize>();
                     content.extend(output.content);
-                    if output.stop_reason.is_some() {
+                    if output.stop_reason.is_some() && stop_reason != Some(StopReason::ToolUse) {
                         stop_reason = output.stop_reason;
                     }
                 }
             }
         }
-        // The truncation signal is on the response, not the output items.
-        if body.get("status").and_then(Value::as_str) == Some("incomplete")
-            && body
+        // The incomplete reason is on the response, not the output items.
+        if body.get("status").and_then(Value::as_str) == Some("incomplete") {
+            match body
                 .get("incomplete_details")
                 .and_then(|details| details.get("reason"))
                 .and_then(Value::as_str)
-                == Some("max_output_tokens")
-        {
-            stop_reason = Some(StopReason::MaxTokens);
+            {
+                Some("max_output_tokens") => stop_reason = Some(StopReason::MaxTokens),
+                Some("content_filter") => stop_reason = Some(StopReason::ContentFilter),
+                _ => {}
+            }
         }
         let outputs = vec![if has_output {
             ResponseOutput {
+                url_citations,
                 role,
                 content,
                 stop_reason,
             }
         } else {
             ResponseOutput {
+                url_citations: Vec::new(),
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: String::new(),
                 }],
-                stop_reason: Some(StopReason::EndTurn),
+                // An incomplete response can have no output items.
+                stop_reason: stop_reason.or(Some(StopReason::EndTurn)),
             }
         }];
         let response = AggLlmResponse {
@@ -324,23 +465,18 @@ impl FormatCodec for OpenAiResponsesCodec {
     }
 }
 
-/// Decodes Responses `input` into ordered normalized messages and inline
-/// instruction blocks.
-///
-/// Inline `system` and `developer` message items are returned as instruction
-/// blocks rather than conversation turns. Classifying them here, before any
-/// reasoning or tool-call state-machine transitions, prevents an instruction
-/// item from flushing pending reasoning or disturbing tool-call grouping.
+/// Decodes Responses `input` into ordered normalized messages.
 fn decode_responses_input(
     value: &Value,
+    stored_state: bool,
+    custom_call_outputs: &mut Vec<String>,
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
-) -> Result<(Vec<Message>, Vec<InstructionBlock>)> {
+) -> Result<Vec<Message>> {
     match value {
-        Value::String(text) => Ok((vec![Message::text(Role::User, text)], Vec::new())),
+        Value::String(text) => Ok(vec![Message::text(Role::User, text)]),
         Value::Array(items) => {
             let mut messages = Vec::new();
-            let mut instructions = Vec::new();
             let mut pending_tool_calls = Vec::new();
             let mut pending_tool_outputs = Vec::new();
             let mut deferred_messages = Vec::new();
@@ -374,17 +510,35 @@ fn decode_responses_input(
                             item.get("role").and_then(Value::as_str),
                             &format!("$.input[{index}].role"),
                         )?;
-                        let content =
-                            decode_responses_content(item.get("content").unwrap_or(&Value::Null));
-                        // Inline system and developer input items are instructions, not
-                        // conversation turns. Classify them before any state-machine
-                        // transitions so they do not flush pending reasoning or disturb
-                        // tool-call grouping.
-                        if matches!(role, Role::System | Role::Developer) {
-                            instructions.push(InstructionBlock { role, content });
+                        let content_value = item.get("content").unwrap_or(&Value::Null);
+                        if is_responses_native_input_item(content_value) {
+                            return Err(TranslationError::InvalidValue {
+                                path: format!("$.input[{index}].content.type"),
+                                message: "native Responses items must be top-level input items"
+                                    .to_string(),
+                            });
+                        }
+                        if let Some(content_index) = content_value.as_array().and_then(|blocks| {
+                            blocks.iter().position(is_responses_native_input_item)
+                        }) {
+                            return Err(TranslationError::InvalidValue {
+                                path: format!("$.input[{index}].content[{content_index}].type"),
+                                message: "native Responses items must be top-level input items"
+                                    .to_string(),
+                            });
+                        }
+                        let mut content = decode_responses_content(content_value);
+                        // Inline instructions wait behind an open tool block or pending
+                        // reasoning. They never split tool calls from their outputs, and
+                        // reasoning keeps its place before them.
+                        if matches!(role, Role::System | Role::Developer)
+                            && !(pending_tool_calls.is_empty()
+                                && pending_tool_outputs.is_empty()
+                                && pending_reasoning.is_empty())
+                        {
+                            deferred_messages.push(Message::new(role, content));
                             continue;
                         }
-                        let mut content = content;
                         // Reasoning that precedes an assistant message belongs to
                         // that turn; fold it in so it never surfaces as its own
                         // (empty-looking) assistant message downstream.
@@ -395,6 +549,10 @@ fn decode_responses_input(
                             let mut merged = std::mem::take(&mut pending_reasoning);
                             merged.append(&mut content);
                             content = merged;
+                            // Instructions held behind the reasoning came before this turn.
+                            if pending_tool_outputs.is_empty() {
+                                messages.append(&mut deferred_messages);
+                            }
                         }
                         if role != Role::Assistant {
                             flush_unattached_responses_reasoning(
@@ -411,7 +569,15 @@ fn decode_responses_input(
                             &mut pending_tool_outputs,
                             &mut deferred_messages,
                             &mut pending_reasoning,
-                            Message { role, content },
+                            Message {
+                                role,
+                                content,
+                                phase: if role == Role::Assistant {
+                                    item.get("phase").and_then(Value::as_str).map(str::to_owned)
+                                } else {
+                                    None
+                                },
+                            },
                         );
                     }
                     Some("reasoning") => {
@@ -471,20 +637,94 @@ fn decode_responses_input(
                         pending_tool_calls.push(ToolCall {
                             id,
                             name,
-                            arguments: item.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                            arguments: decode_tool_arguments(item),
                         });
                     }
-                    Some("function_call_output") => {
+                    kind @ (Some("function_call_output") | Some("custom_tool_call_output")) => {
                         let tool_call_id = item
                             .get("call_id")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        let output_text = item.get("output").map(json_string).unwrap_or_default();
+                        // A structured output keeps its typed text, image, and file parts;
+                        // any other shape rides through as one text block.
+                        let content = match item.get("output") {
+                            Some(output @ Value::Array(_)) => decode_responses_content(output),
+                            output => vec![ContentBlock::Text {
+                                text: output.map(json_string).unwrap_or_default(),
+                            }],
+                        };
+                        // An output whose call is not in this body answers a call the provider
+                        // holds behind `previous_response_id`; it stays a tool result so routing
+                        // sees a tool continuation, not a new user turn. Without stored state
+                        // the request is malformed, and the output becomes readable user text.
+                        let answers_pending_call = pending_tool_calls
+                            .iter()
+                            .any(|call| call.id == tool_call_id);
+                        if !answers_pending_call && !stored_state {
+                            let output_text = text_from_blocks(&content, " ");
+                            let message = Message::text(
+                                Role::User,
+                                format!("Tool result {tool_call_id}: {output_text}"),
+                            );
+                            push_responses_non_tool_message(
+                                &mut messages,
+                                &mut pending_tool_calls,
+                                &mut pending_tool_outputs,
+                                &mut deferred_messages,
+                                &mut pending_reasoning,
+                                message,
+                            );
+                            continue;
+                        }
+                        // The encoder types an output by the call it answers; a stored custom
+                        // output has no call in this body, so its type is carried separately.
+                        if !answers_pending_call && kind == Some("custom_tool_call_output") {
+                            custom_call_outputs.push(tool_call_id.clone());
+                        }
                         pending_tool_outputs.push(ToolResult {
                             tool_call_id,
-                            content: vec![ContentBlock::Text { text: output_text }],
+                            content,
                             is_error: None,
+                        });
+                    }
+                    Some("custom_tool_call") => {
+                        // A freeform call carries a raw `input` string; it rides through the IR
+                        // as the single `input` argument of a function-style call.
+                        if !pending_tool_outputs.is_empty() {
+                            flush_responses_tool_block(
+                                &mut messages,
+                                &mut pending_tool_calls,
+                                &mut pending_tool_outputs,
+                                &mut deferred_messages,
+                                &mut pending_reasoning,
+                            );
+                        }
+                        let id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| match &policy.deterministic_ids {
+                                DeterministicIdPolicy::GenerateStable { prefix } => {
+                                    stable_id(prefix, index + 1)
+                                }
+                                DeterministicIdPolicy::Preserve => String::new(),
+                            });
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let input = item
+                            .get("input")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        pending_tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments: json!({crate::codex_custom_tools::INPUT_ARGUMENT: input}),
                         });
                     }
                     None => {
@@ -494,14 +734,30 @@ fn decode_responses_input(
                                 .to_string(),
                         });
                     }
+                    // Tool definitions, not conversation; decoded separately by the request
+                    // decoder and re-emitted in place by the request encoder.
+                    Some("additional_tools") => {}
                     _ => {
-                        let message = Message {
-                            role: Role::User,
-                            content: vec![ContentBlock::Unknown {
+                        let message = Message::new(
+                            match item_type {
+                                Some(
+                                    "shell_call"
+                                    | "apply_patch_call"
+                                    | "computer_call"
+                                    | "image_generation_call",
+                                ) => Role::Assistant,
+                                Some(
+                                    "shell_call_output"
+                                    | "apply_patch_call_output"
+                                    | "computer_call_output",
+                                ) => Role::Tool,
+                                _ => Role::User,
+                            },
+                            vec![ContentBlock::Unknown {
                                 provider: WireFormat::OpenAiResponses.into(),
                                 raw: Value::Object(item.clone()),
                             }],
-                        };
+                        );
                         flush_unattached_responses_reasoning(
                             &mut messages,
                             &mut pending_tool_calls,
@@ -532,12 +788,10 @@ fn decode_responses_input(
             // Trailing reasoning with no assistant turn to join keeps the
             // historical standalone-message shape.
             if !pending_reasoning.is_empty() {
-                messages.push(Message {
-                    role: Role::Assistant,
-                    content: pending_reasoning,
-                });
+                messages.push(Message::new(Role::Assistant, pending_reasoning));
             }
-            Ok((messages, instructions))
+            messages.append(&mut deferred_messages);
+            Ok(messages)
         }
         _ => Err(TranslationError::InvalidType {
             path: "$.input".to_string(),
@@ -584,10 +838,7 @@ fn flush_unattached_responses_reasoning(
     if pending_reasoning.is_empty() || !pending_tool_calls.is_empty() {
         return;
     }
-    let message = Message {
-        role: Role::Assistant,
-        content: std::mem::take(pending_reasoning),
-    };
+    let message = Message::new(Role::Assistant, std::mem::take(pending_reasoning));
     push_responses_non_tool_message(
         messages,
         pending_tool_calls,
@@ -596,6 +847,8 @@ fn flush_unattached_responses_reasoning(
         pending_reasoning,
         message,
     );
+    // Instructions held behind the reasoning follow it.
+    messages.append(deferred_messages);
 }
 
 /// Flushes pending function calls and matching outputs while preserving adjacency.
@@ -608,11 +861,6 @@ fn flush_responses_tool_block(
     deferred_messages: &mut Vec<Message>,
     pending_reasoning: &mut Vec<ContentBlock>,
 ) {
-    let tool_call_ids = pending_tool_calls
-        .iter()
-        .map(|call| call.id.clone())
-        .collect::<HashSet<_>>();
-
     if !pending_tool_calls.is_empty() {
         let mut content = std::mem::take(pending_reasoning);
         content.extend(
@@ -620,26 +868,14 @@ fn flush_responses_tool_block(
                 .into_iter()
                 .map(ContentBlock::ToolCall),
         );
-        messages.push(Message {
-            role: Role::Assistant,
-            content,
-        });
+        messages.push(Message::new(Role::Assistant, content));
     }
 
     for output in std::mem::take(pending_tool_outputs) {
-        if tool_call_ids.contains(&output.tool_call_id) {
-            messages.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult(output)],
-            });
-        } else {
-            let tool_call_id = output.tool_call_id;
-            let output_text = text_from_blocks(&output.content, " ");
-            messages.push(Message::text(
-                Role::User,
-                format!("Tool result {tool_call_id}: {output_text}"),
-            ));
-        }
+        messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(output)],
+        ));
     }
 
     messages.append(deferred_messages);
@@ -647,43 +883,35 @@ fn flush_responses_tool_block(
 
 // Decodes a Responses reasoning item into private reasoning IR content.
 fn decode_responses_reasoning_item(item: &Map<String, Value>) -> Vec<ContentBlock> {
+    if let Some((text, signature)) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .and_then(super::decode_anthropic_thinking)
+    {
+        return vec![ContentBlock::Reasoning {
+            text,
+            signature: Some(signature),
+            details: Vec::new(),
+        }];
+    }
     let mut parts = Vec::new();
     collect_responses_reasoning_text(item.get("content"), &mut parts);
     collect_responses_reasoning_text(item.get("summary"), &mut parts);
     if let Some(text) = item.get("text").and_then(Value::as_str) {
         parts.push(text.to_string());
     }
+    // Encrypted reasoning must be replayed under the provider-issued item id;
+    // retain the original item only when it carries that opaque payload.
+    let details = if item.get("encrypted_content").is_some() {
+        vec![Value::Object(item.clone())]
+    } else {
+        Vec::new()
+    };
     vec![ContentBlock::Reasoning {
         text: parts.join("\n"),
         signature: None,
-        details: Vec::new(),
+        details,
     }]
-}
-
-// Collects text from the known Responses reasoning content/summary shapes.
-fn collect_responses_reasoning_text(value: Option<&Value>, out: &mut Vec<String>) {
-    match value {
-        Some(Value::String(text)) if !text.is_empty() => out.push(text.clone()),
-        Some(Value::Array(items)) => {
-            for item in items {
-                match item {
-                    Value::String(text) if !text.is_empty() => out.push(text.clone()),
-                    Value::Object(object) => {
-                        if matches!(
-                            object.get("type").and_then(Value::as_str),
-                            Some("reasoning_text" | "summary_text" | "text")
-                        ) && let Some(text) = object.get("text").and_then(Value::as_str)
-                            && !text.is_empty()
-                        {
-                            out.push(text.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 // Decodes Responses content arrays or strings into normalized content blocks.
@@ -729,6 +957,12 @@ fn decode_responses_content(value: &Value) -> Vec<ContentBlock> {
                             out.push(ContentBlock::Image { source });
                         }
                     }
+                    Some("input_video" | "video_url") => out.push(ContentBlock::Video {
+                        source: crate::codecs::media::decode_video_source(block),
+                    }),
+                    Some("input_audio") => out.push(ContentBlock::Audio {
+                        source: MediaSource::Raw(Value::Object(block.clone())),
+                    }),
                     Some("input_file") => out.push(ContentBlock::File {
                         source: decode_file_source(block),
                     }),
@@ -794,6 +1028,7 @@ fn request_role_from_responses(role: Option<&str>, path: &str) -> Result<Role> {
 fn decode_responses_tools(
     value: Option<&Value>,
     namespaces: &mut Map<String, Value>,
+    custom_tools: &mut Map<String, Value>,
 ) -> Vec<ToolDefinition> {
     let Some(tools) = value.and_then(Value::as_array) else {
         return Vec::new();
@@ -810,7 +1045,8 @@ fn decode_responses_tools(
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty());
-            for mut child in decode_responses_tools(tool.get("tools"), namespaces) {
+            let description = tool.get("description").and_then(Value::as_str);
+            for mut child in decode_responses_tools(tool.get("tools"), namespaces, custom_tools) {
                 // A nested container already qualified its own children, and the
                 // innermost name is the one that identifies the tool.
                 let already_qualified = namespaces.contains_key(&child.name);
@@ -820,11 +1056,37 @@ fn decode_responses_tools(
                     let qualified =
                         crate::codex_namespaces::qualified_tool_name(container, &child.name);
                     crate::codex_namespaces::record_tool_namespace(
-                        namespaces, &qualified, container,
+                        namespaces,
+                        &qualified,
+                        container,
+                        description,
                     );
                     child.name = qualified;
                 }
                 out.push(child);
+            }
+        } else if tool.get("type").and_then(Value::as_str) == Some("custom") {
+            // A freeform tool takes a raw string, not JSON arguments. The IR sees it as a
+            // function with a single `input` argument; the verbatim definition is kept so a
+            // Responses upstream still receives the freeform tool. The definition is keyed by
+            // the tool's own name: Codex defines its freeform tools at the top level, so a
+            // custom tool nested in a namespace container (which would be renamed above) is
+            // not restored verbatim and goes upstream as the equivalent function tool.
+            if let Some(name) = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                custom_tools.insert(name.to_string(), Value::Object(tool.clone()));
+                out.push(ToolDefinition {
+                    name: name.to_string(),
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    parameters: crate::codex_custom_tools::input_schema(),
+                    strict: None,
+                });
             }
         } else if tool.get("type").and_then(Value::as_str) == Some("function") {
             if let Some(function) = tool.get("function").and_then(Value::as_object) {
@@ -917,6 +1179,14 @@ fn decode_responses_tool_choice(value: &Value) -> Option<ToolChoice> {
         Value::String(text) if text == "auto" => Some(ToolChoice::Auto),
         Value::String(text) if text == "required" => Some(ToolChoice::Required),
         Value::String(text) if text == "none" => Some(ToolChoice::None),
+        Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("custom") => {
+            object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| ToolChoice::Tool {
+                    name: name.to_string(),
+                })
+        }
         Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("function") => {
             // A forced tool has to name the same thing its definition does, or
             // the upstream rejects a choice naming a tool it was never offered.
@@ -934,6 +1204,11 @@ fn decode_responses_tool_choice(value: &Value) -> Option<ToolChoice> {
                     },
                 }
             })
+        }
+        Value::Object(object)
+            if object.get("type").and_then(Value::as_str) == Some("allowed_tools") =>
+        {
+            Some(ToolChoice::Raw(value.clone()))
         }
         Value::Object(_) => None,
         _ => Some(ToolChoice::Raw(value.clone())),
@@ -1016,17 +1291,36 @@ fn encode_responses_input(
     diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
     namespaces: Option<&Map<String, Value>>,
+    custom_tools: &std::collections::HashSet<String>,
+    mut custom_call_ids: std::collections::HashSet<String>,
 ) -> Result<Value> {
-    if messages.len() == 1
-        && matches!(messages[0].role, Role::User)
-        && messages[0].content.len() == 1
-        && matches!(messages[0].content[0], ContentBlock::Text { .. })
-        && let ContentBlock::Text { text } = &messages[0].content[0]
-    {
-        return Ok(Value::String(text.clone()));
-    }
+    // Call ids of freeform tool calls emitted by this pass, seeded with the ids of stored-state
+    // custom outputs. A tool result is typed by the call it answers, and Responses history
+    // always lists the call before its output, so recording ids as calls are encoded is enough
+    // to type the outputs that follow.
+    //
+    // A lone user text is still sent as an item list: the Codex backend rejects a string `input`.
     let mut encoded = Vec::new();
+    // Some upstream translators (Kimi K3) resolve a tool output by an explicit
+    // `name`, so pair every output with the name of the call it answers.
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
     for message in messages {
+        for block in &message.content {
+            if let ContentBlock::ToolCall(call) = block {
+                call_names.insert(call.id.as_str(), call.name.as_str());
+            }
+        }
+    }
+    for message in messages {
+        // The decoder carries each native top-level input item as one
+        // provider-qualified block, so replay that block in place.
+        if let [ContentBlock::Unknown { provider, raw }] = message.content.as_slice()
+            && provider.as_str() == WireFormat::OpenAiResponses.as_str()
+            && is_responses_native_input_item(raw)
+        {
+            encoded.push(raw.clone());
+            continue;
+        }
         // Anthropic-signed thinking cannot be sent as Responses input.
         let content = message
             .content
@@ -1051,50 +1345,148 @@ fn encode_responses_input(
                 ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)
             )
         }) {
-            encoded.extend(
-                content
-                    .iter()
-                    .filter_map(|block| encode_responses_special_input(block, namespaces)),
-            );
+            let mut visible_content = Vec::new();
+            for block in &content {
+                if let Some(item) = encode_responses_special_input(
+                    block,
+                    namespaces,
+                    &call_names,
+                    custom_tools,
+                    &mut custom_call_ids,
+                    diagnostics,
+                    policy,
+                )? {
+                    if !visible_content.is_empty() {
+                        let content =
+                            encode_responses_content(&visible_content, diagnostics, policy)?;
+                        encoded.push(encode_responses_message(message, content));
+                        visible_content.clear();
+                    }
+                    encoded.push(item);
+                } else if !matches!(block, ContentBlock::Reasoning { .. }) {
+                    visible_content.push(block.clone());
+                }
+            }
+            if !visible_content.is_empty() {
+                let content = encode_responses_content(&visible_content, diagnostics, policy)?;
+                encoded.push(encode_responses_message(message, content));
+            }
             continue;
         }
         let mut visible_content = Vec::new();
         let mut emitted_special = false;
+        let mut omitted_reasoning = false;
         for block in &content {
-            if let Some(item) = encode_responses_special_input(block, namespaces) {
+            if let Some(item) = encode_responses_special_input(
+                block,
+                namespaces,
+                &call_names,
+                custom_tools,
+                &mut custom_call_ids,
+                diagnostics,
+                policy,
+            )? {
                 encoded.push(item);
                 emitted_special = true;
-            } else {
+            } else if !matches!(block, ContentBlock::Reasoning { .. }) {
                 visible_content.push(block.clone());
+            } else {
+                omitted_reasoning = true;
             }
         }
-        if !visible_content.is_empty() || !emitted_special {
+        if !visible_content.is_empty()
+            || (!emitted_special && !omitted_reasoning)
+            || (message.role == Role::Assistant && message.phase.is_some())
+        {
             let content = encode_responses_content(&visible_content, diagnostics, policy)?;
-            encoded.push(json!({
-                "type": "message",
-                "role": role_to_responses(message.role),
-                "content": content,
-            }));
+            encoded.push(encode_responses_message(message, content));
         }
     }
+    pair_tool_calls_with_outputs(&mut encoded);
     Ok(Value::Array(encoded))
+}
+
+// Responses defines `phase` only on assistant message items, so drop it elsewhere.
+fn encode_responses_message(message: &Message, content: Value) -> Value {
+    let mut item = json!({
+        "type": "message",
+        "role": role_to_responses(message.role),
+        "content": content,
+    });
+    if let (Role::Assistant, Some(phase)) = (message.role, &message.phase) {
+        item["phase"] = json!(phase);
+    }
+    item
+}
+
+// Moves each tool output directly behind the call it answers. A turn with
+// parallel tool calls otherwise serializes as call,call,output,output, which
+// upstreams that pair by adjacency (Kimi K3) resolve to the wrong call.
+fn pair_tool_calls_with_outputs(items: &mut Vec<Value>) {
+    let call_id = |item: &Value, kind: &str| {
+        (item.get("type").and_then(Value::as_str) == Some(kind))
+            .then(|| {
+                item.get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
+    let mut index = 0;
+    while index < items.len() {
+        // Freeform (`custom`) calls pair with `custom_tool_call_output` the same way.
+        let (id, output_kind) = match call_id(&items[index], "function_call") {
+            Some(id) => (id, "function_call_output"),
+            None => match call_id(&items[index], "custom_tool_call") {
+                Some(id) => (id, "custom_tool_call_output"),
+                None => {
+                    index += 1;
+                    continue;
+                }
+            },
+        };
+        let output = items
+            .iter()
+            .skip(index + 1)
+            .take_while(|item| item.get("type").and_then(Value::as_str) != Some("message"))
+            .position(|item| call_id(item, output_kind).as_deref() == Some(&id))
+            .map(|offset| index + 1 + offset);
+        if let Some(output) = output
+            && output != index + 1
+        {
+            let item = items.remove(output);
+            items.insert(index + 1, item);
+        }
+        index += 1;
+    }
 }
 
 // Encodes IR blocks that Responses represents as top-level input items.
 fn encode_responses_special_input(
     block: &ContentBlock,
     namespaces: Option<&Map<String, Value>>,
-) -> Option<Value> {
-    match block {
+    call_names: &HashMap<&str, &str>,
+    custom_tools: &std::collections::HashSet<String>,
+    custom_call_ids: &mut std::collections::HashSet<String>,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Option<Value>> {
+    Ok(match block {
         ContentBlock::Reasoning {
             text,
             signature: None,
-            ..
-        } => Some(json!({
-            "type": "reasoning",
-            "content": [{"type": "reasoning_text", "text": text}],
-            "summary": [],
-        })),
+            details,
+        } => encode_responses_reasoning_input(text, details),
+        ContentBlock::ToolCall(call) if custom_tools.contains(&call.name) => {
+            // A freeform tool call replays as `custom_tool_call` with its raw input.
+            custom_call_ids.insert(call.id.clone());
+            Some(json!({
+                "type": "custom_tool_call",
+                "call_id": call.id,
+                "name": call.name,
+                "input": crate::codex_custom_tools::input_from_arguments(&call.arguments),
+            }))
+        }
         ContentBlock::ToolCall(call) => {
             // A Responses client dispatches on name plus namespace, so undo the
             // qualification this request applied for a flat upstream.
@@ -1102,7 +1494,7 @@ fn encode_responses_special_input(
                 .and_then(|namespaces| {
                     crate::codex_namespaces::split_qualified_name(namespaces, &call.name)
                 })
-                .map_or((call.name.clone(), None), |(name, namespace)| {
+                .map_or((call.name.as_str(), None), |(name, namespace)| {
                     (name, Some(namespace))
                 });
             let mut item = json!({
@@ -1112,17 +1504,67 @@ fn encode_responses_special_input(
                 "arguments": json_string(&call.arguments),
             });
             if let Some(namespace) = namespace {
-                item["namespace"] = Value::String(namespace);
+                item["namespace"] = Value::String(namespace.to_string());
             }
             Some(item)
         }
-        ContentBlock::ToolResult(result) => Some(json!({
-            "type": "function_call_output",
-            "call_id": result.tool_call_id,
-            "output": text_from_blocks(&result.content, " "),
-        })),
+        ContentBlock::ToolResult(result) => {
+            // A result answering a freeform call replays as `custom_tool_call_output`; anything
+            // else is a `function_call_output`.
+            let mut item = json!({
+                "type": if custom_call_ids.contains(&result.tool_call_id) {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                },
+                "call_id": result.tool_call_id,
+                "output": encode_responses_tool_output(&result.content, diagnostics, policy)?,
+            });
+            // Carry the paired call's name, un-qualified to match the emitted
+            // function_call, for upstreams that resolve outputs by name.
+            if let Some(name) = call_names.get(result.tool_call_id.as_str()) {
+                let name = namespaces
+                    .and_then(|namespaces| {
+                        crate::codex_namespaces::split_qualified_name(namespaces, name)
+                    })
+                    .map_or(*name, |(name, _)| name);
+                item["name"] = Value::String(name.to_string());
+            }
+            Some(item)
+        }
         _ => None,
+    })
+}
+
+// Encodes reasoning in the shape accepted for Responses input history. Response
+// output items may carry `content`, but replayed input items must avoid it.
+fn encode_responses_reasoning_input(text: &str, details: &[Value]) -> Option<Value> {
+    for detail in details {
+        let Some(detail) = detail.as_object() else {
+            continue;
+        };
+        if detail.get("type").and_then(Value::as_str) != Some("reasoning") {
+            continue;
+        }
+        let mut item = Map::new();
+        item.insert("type".to_string(), Value::String("reasoning".to_string()));
+        for field in ["id", "summary", "encrypted_content"] {
+            if let Some(value) = detail.get(field) {
+                item.insert(field.to_string(), value.clone());
+            }
+        }
+        item.entry("summary".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        return Some(Value::Object(item));
     }
+
+    if text.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": text}],
+    }))
 }
 
 // Maps normalized roles back to Responses role strings.
@@ -1159,21 +1601,20 @@ fn encode_responses_content(
             ContentBlock::Refusal { text } => {
                 blocks.push(json!({"type": "refusal", "refusal": text}));
             }
-            ContentBlock::Image { source } => {
-                blocks.push(json!({"type": "input_image", "image_url": source}));
+            ContentBlock::Image { source } => match responses_image_part(source) {
+                Some(part) => blocks.push(part),
+                None => {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Responses codec could not map image content",
+                    )?;
+                    blocks.push(json!({"type": "input_text", "text": image_source_text(source)}));
+                }
+            },
+            ContentBlock::Audio { source } => {
+                blocks.push(crate::codecs::media::audio_part(source)?);
             }
-            ContentBlock::Audio { source } => blocks.push(match source {
-                MediaSource::Raw(raw) => json!({"type": "input_text", "text": json_string(raw)}),
-                MediaSource::Url { url, media_type } => json!({
-                    "type": "input_audio",
-                    "audio_url": url,
-                    "media_type": media_type,
-                }),
-                MediaSource::Base64 { media_type, data } => json!({
-                    "type": "input_audio",
-                    "audio": {"media_type": media_type, "data": data},
-                }),
-            }),
             ContentBlock::Video { source } => blocks.push(match source {
                 MediaSource::Raw(raw) => json!({"type": "input_text", "text": json_string(raw)}),
                 MediaSource::Url { url, media_type } => json!({
@@ -1186,8 +1627,21 @@ fn encode_responses_content(
                     "video": {"media_type": media_type, "data": data},
                 }),
             }),
-            ContentBlock::File { source } => {
-                blocks.push(json!({"type": "input_file", "file": source}));
+            ContentBlock::File { source } => match responses_file_part(source) {
+                Some(part) => blocks.push(part),
+                None => {
+                    push_lossy(
+                        diagnostics,
+                        policy,
+                        "Responses codec could not map file content",
+                    )?;
+                    blocks.push(json!({"type": "input_text", "text": file_source_text(source)}));
+                }
+            },
+            ContentBlock::Mcp(_) => {
+                return Err(TranslationError::LossyConversion(
+                    "MCP history encoding is not implemented".into(),
+                ));
             }
             ContentBlock::Unknown { raw, .. } => {
                 push_lossy(
@@ -1205,18 +1659,69 @@ fn encode_responses_content(
     Ok(Value::Array(blocks))
 }
 
+// Encodes tool-result content as a `function_call_output.output`: a string when it is
+// text only, otherwise the typed `input_text` / `input_image` / `input_file` parts.
+fn encode_responses_tool_output(
+    content: &[ContentBlock],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    let text_only = content.iter().all(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+        )
+    });
+    if text_only {
+        return Ok(Value::String(text_from_blocks(content, " ")));
+    }
+    encode_responses_content(content, diagnostics, policy)
+}
+
+fn responses_image_part(source: &ImageSource) -> Option<Value> {
+    if let ImageSource::Raw(raw) = source
+        && raw.get("type").and_then(Value::as_str) == Some("input_image")
+        && raw.get("file_id").and_then(Value::as_str).is_some()
+    {
+        return Some(raw.clone());
+    }
+    let ImagePayload { url, detail } = image_payload(source)?;
+    Some(image_part(
+        WireFormat::OpenAiResponses,
+        &url,
+        detail.as_deref(),
+    ))
+}
+
+fn responses_file_part(source: &FileSource) -> Option<Value> {
+    let mut part = file_payload(source)?;
+    part.insert("type".to_string(), Value::String("input_file".to_string()));
+    Some(Value::Object(part))
+}
+
 // Encodes normalized tool definitions into Responses tool JSON.
 // Encodes normalized tools as Responses entries.
 //
 // A Responses client understands Codex containers, so a tool whose name this
 // request qualified is regrouped under the container it came from.
 fn encode_responses_tools(
-    tools: &[ToolDefinition],
+    tools: &[Tool],
     namespaces: Option<&Map<String, Value>>,
-) -> Value {
+    custom_tools: Option<&Map<String, Value>>,
+) -> Result<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut containers: Vec<(String, Vec<Value>)> = Vec::new();
     for tool in tools {
+        let tool = tool.function().ok_or_else(|| {
+            TranslationError::LossyConversion(
+                "MCP and provider tool encoding is not implemented".into(),
+            )
+        })?;
+        // A freeform tool goes back out exactly as the client defined it.
+        if let Some(custom) = custom_tools.and_then(|custom| custom.get(&tool.name)) {
+            out.push(custom.clone());
+            continue;
+        }
         let mut item = json!({
             "type": "function",
             "name": tool.name,
@@ -1232,36 +1737,46 @@ fn encode_responses_tools(
         match split {
             None => out.push(item),
             Some((name, namespace)) => {
-                item["name"] = Value::String(name);
+                item["name"] = Value::String(name.to_string());
                 match containers
                     .iter_mut()
                     .find(|(existing, _)| *existing == namespace)
                 {
                     Some((_, children)) => children.push(item),
-                    None => containers.push((namespace, vec![item])),
+                    None => containers.push((namespace.to_string(), vec![item])),
                 }
             }
         }
     }
     for (namespace, children) in containers {
+        let description = namespaces
+            .and_then(|namespaces| {
+                crate::codex_namespaces::namespace_description(namespaces, &namespace)
+            })
+            .unwrap_or_default();
         out.push(json!({
             "type": "namespace",
             "name": namespace,
+            "description": description,
             "tools": children,
         }));
     }
-    Value::Array(out)
+    Ok(Value::Array(out))
 }
 
 // Encodes normalized tool choice into Responses JSON.
 fn encode_responses_tool_choice(
     choice: &ToolChoice,
     namespaces: Option<&Map<String, Value>>,
+    custom_tools: Option<&Map<String, Value>>,
 ) -> Option<Value> {
     match choice {
         ToolChoice::Auto => Some(Value::String("auto".to_string())),
         ToolChoice::Required => Some(Value::String("required".to_string())),
         ToolChoice::None => Some(Value::String("none".to_string())),
+        ToolChoice::Tool { name } if custom_tools.is_some_and(|tools| tools.contains_key(name)) => {
+            Some(json!({"type": "custom", "name": name}))
+        }
         ToolChoice::Tool { name } => {
             let split = namespaces.and_then(|namespaces| {
                 crate::codex_namespaces::split_qualified_name(namespaces, name)
@@ -1292,12 +1807,25 @@ fn decode_responses_output_item(
         return Ok(None);
     };
     match item.get("type").and_then(Value::as_str) {
-        Some("message") => Ok(Some(ResponseOutput {
-            role: role_from_responses(item.get("role").and_then(Value::as_str)),
-            content: decode_responses_content(item.get("content").unwrap_or(&Value::Null)),
-            stop_reason: Some(StopReason::EndTurn),
-        })),
+        Some("message") => {
+            let content = decode_responses_content(item.get("content").unwrap_or(&Value::Null));
+            let stop_reason = if content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Refusal { .. }))
+            {
+                StopReason::ContentFilter
+            } else {
+                StopReason::EndTurn
+            };
+            Ok(Some(ResponseOutput {
+                url_citations: decode_responses_url_citations(item.get("content")),
+                role: role_from_responses(item.get("role").and_then(Value::as_str)),
+                content,
+                stop_reason: Some(stop_reason),
+            }))
+        }
         Some("function_call") => Ok(Some(ResponseOutput {
+            url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::ToolCall(ToolCall {
                 id: item
@@ -1310,17 +1838,81 @@ fn decode_responses_output_item(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                arguments: item.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                arguments: decode_tool_arguments(item),
+            })],
+            stop_reason: Some(StopReason::ToolUse),
+        })),
+        Some("custom_tool_call") => Ok(Some(ResponseOutput {
+            url_citations: Vec::new(),
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                arguments: json!({
+                    crate::codex_custom_tools::INPUT_ARGUMENT:
+                        item.get("input").and_then(Value::as_str).unwrap_or_default()
+                }),
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
         Some("reasoning") => Ok(Some(ResponseOutput {
+            url_citations: Vec::new(),
             role: Role::Assistant,
             content: decode_responses_reasoning_item(item),
             stop_reason: None,
         })),
+        Some(kind) if super::is_native_output(kind) => Ok(Some(ResponseOutput {
+            url_citations: Vec::new(),
+            role: Role::Assistant,
+            content: vec![ContentBlock::Unknown {
+                provider: WireFormat::OpenAiResponses.into(),
+                raw: Value::Object(item.clone()),
+            }],
+            stop_reason: None,
+        })),
         _ => Ok(None),
     }
+}
+
+fn decode_responses_url_citations(content: Option<&Value>) -> Vec<crate::UrlCitation> {
+    let mut citations = Vec::new();
+    let mut text_offset = 0;
+    for part in content.and_then(Value::as_array).into_iter().flatten() {
+        for annotation in part
+            .get("annotations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if annotation["type"] == "url_citation"
+                && let Ok(mut citation) =
+                    serde_json::from_value::<crate::UrlCitation>(annotation.clone())
+            {
+                citation.start_index += text_offset;
+                citation.end_index += text_offset;
+                citations.push(citation);
+            }
+        }
+        let text = match part.get("type").and_then(Value::as_str) {
+            Some("input_text" | "output_text" | "text") => part.get("text"),
+            Some("refusal") => part.get("refusal"),
+            _ => None,
+        };
+        text_offset += text
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .count();
+    }
+    citations
 }
 
 // Encodes normalized response outputs into Responses output items.
@@ -1329,11 +1921,49 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
         outputs
             .iter()
             .flat_map(|output| {
-                let has_tool_calls = output
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolCall(_)));
-                let text = text_from_blocks(&output.content, "");
+                let has_output_items = output.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolCall(_))
+                        || matches!(block, ContentBlock::Unknown { provider, raw }
+                            if provider.as_str() == WireFormat::OpenAiResponses.as_str()
+                                && raw["type"].as_str().is_some_and(super::is_native_output))
+                });
+                let mut content = Vec::new();
+                let mut text_offset = 0;
+                for block in &output.content {
+                    match block {
+                        ContentBlock::Text { text } => {
+                            let text_end = text_offset + text.chars().count();
+                            let annotations = output
+                                .url_citations
+                                .iter()
+                                .filter(|citation| {
+                                    citation.start_index >= text_offset
+                                        && citation.end_index <= text_end
+                                })
+                                .map(|citation| {
+                                    json!({
+                                        "type": "url_citation",
+                                        "start_index": citation.start_index - text_offset,
+                                        "end_index": citation.end_index - text_offset,
+                                        "url": citation.url,
+                                        "title": citation.title,
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            content.push(json!({
+                                "type": "output_text",
+                                "text": text,
+                                "annotations": annotations,
+                            }));
+                            text_offset = text_end;
+                        }
+                        ContentBlock::Refusal { text } => {
+                            content.push(json!({"type": "refusal", "refusal": text}));
+                            text_offset += text.chars().count();
+                        }
+                        _ => {}
+                    }
+                }
                 let reasoning = reasoning_text_from_blocks(&output.content, "\n");
                 let status = if matches!(output.stop_reason, Some(StopReason::MaxTokens)) {
                     "incomplete"
@@ -1342,21 +1972,62 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                 };
                 let mut items = Vec::new();
 
-                if !reasoning.is_empty() {
-                    items.push(encode_responses_reasoning_output(&reasoning));
+                let encrypted_reasoning = output.content.iter().find_map(|block| match block {
+                    ContentBlock::Reasoning { details, .. } => encrypted_reasoning_data(details),
+                    _ => None,
+                });
+                let encrypted_reasoning_id = output.content.iter().find_map(|block| match block {
+                    ContentBlock::Reasoning { details, .. } => encrypted_reasoning_item_id(details),
+                    _ => None,
+                });
+                let has_signed_reasoning = output.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Reasoning {
+                            signature: Some(_),
+                            ..
+                        }
+                    )
+                });
+                if has_signed_reasoning {
+                    for (index, block) in output.content.iter().enumerate() {
+                        if let ContentBlock::Reasoning {
+                            text,
+                            signature,
+                            details,
+                        } = block
+                        {
+                            let encrypted = signature
+                                .as_deref()
+                                .map(|signature| super::encode_anthropic_thinking(text, signature))
+                                .or_else(|| encrypted_reasoning_data(details));
+                            let id = encrypted_reasoning_item_id(details)
+                                .unwrap_or_else(|| format!("rs_switchyard_{index}"));
+                            items.push(encode_responses_reasoning_output(
+                                text,
+                                encrypted.as_deref(),
+                                Some(&id),
+                            ));
+                        }
+                    }
+                } else if !reasoning.is_empty() || encrypted_reasoning.is_some() {
+                    items.push(encode_responses_reasoning_output(
+                        &reasoning,
+                        encrypted_reasoning.as_deref(),
+                        encrypted_reasoning_id.as_deref(),
+                    ));
                 }
 
-                if !text.is_empty() || (!has_tool_calls && reasoning.is_empty()) {
+                if content.is_empty() && !has_output_items && reasoning.is_empty() {
+                    content.push(json!({"type": "output_text", "text": "", "annotations": []}));
+                }
+                if !content.is_empty() {
                     items.push(json!({
                         "type": "message",
                         "id": "msg_switchyard",
                         "status": status,
                         "role": role_to_responses(output.role),
-                        "content": [{
-                            "type": "output_text",
-                            "text": text,
-                            "annotations": [],
-                        }],
+                        "content": content,
                     }));
                 }
 
@@ -1367,6 +2038,12 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
                         "name": call.name,
                         "arguments": json_string_python_style(&call.arguments),
                     })),
+                    ContentBlock::Unknown { provider, raw }
+                        if provider.as_str() == WireFormat::OpenAiResponses.as_str()
+                            && raw["type"].as_str().is_some_and(super::is_native_output) =>
+                    {
+                        Some(raw.clone())
+                    }
                     _ => None,
                 }));
 
@@ -1376,18 +2053,40 @@ fn encode_responses_output(outputs: &[ResponseOutput]) -> Value {
     )
 }
 
-// Encodes private reasoning as a separate Responses output item.
-fn encode_responses_reasoning_output(text: &str) -> Value {
-    json!({
+// Encodes private reasoning as a separate Responses output item. An encrypted-only item
+// carries no text part but keeps `encrypted_content` so the client can replay it.
+fn encode_responses_reasoning_output(
+    text: &str,
+    encrypted: Option<&str>,
+    item_id: Option<&str>,
+) -> Value {
+    // Standard Responses shape: text as `summary_text` parts, which is what clients record.
+    let mut summary = Vec::new();
+    if !text.is_empty() {
+        summary.push(json!({"type": "summary_text", "text": text}));
+    }
+    // Encrypted reasoning verifies only under the id it was issued with, so reuse it.
+    let mut item = json!({
         "type": "reasoning",
-        "id": "rs_switchyard",
+        "id": item_id.unwrap_or("rs_switchyard"),
         "status": "completed",
-        "content": [{
-            "type": "reasoning_text",
-            "text": text,
-        }],
-        "summary": [],
-    })
+        "summary": summary,
+    });
+    if let Some(encrypted) = encrypted {
+        item["encrypted_content"] = Value::String(encrypted.to_string());
+    }
+    item
+}
+
+fn decode_tool_arguments(item: &Map<String, Value>) -> Value {
+    item.get("arguments")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| value.clone())
+        })
+        .unwrap_or_else(|| json!({}))
 }
 
 // Serializes JSON with Python-like spacing to match legacy converter behavior.
@@ -1433,15 +2132,36 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
         .or_else(|| value.get("prompt_tokens_details"))
         .and_then(|details| details.get("cached_tokens"))
         .and_then(Value::as_u64);
-    let input_tokens = aggregate_input_tokens
-        .map(|tokens| tokens.saturating_sub(cached_input_tokens.unwrap_or(0)));
+    let cache_creation_input_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value.get("prompt_tokens_details").and_then(|details| {
+                details
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| details.get("cache_creation_tokens").and_then(Value::as_u64))
+            })
+        });
+    let input_tokens = aggregate_input_tokens.map(|tokens| {
+        tokens
+            .saturating_sub(cached_input_tokens.unwrap_or(0))
+            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
+    });
     let output_tokens = value
         .get("output_tokens")
         .or_else(|| value.get("completion_tokens"))
         .and_then(Value::as_u64);
     Usage {
+        provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
-        cache: Usage::cache_details(cached_input_tokens, None),
+        cache: crate::codecs::common::cache_usage_details(
+            value,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+        ),
         output_tokens,
         total_tokens: value
             .get("total_tokens")
@@ -1454,7 +2174,6 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
         // The Responses API shape carries no cost field; aggregator cost is
         // picked up by the openai_chat codec, which is the format this
         // platform's llm_clients actually use.
-        cost: None,
         reasoning_tokens: value
             .get("output_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
@@ -1468,7 +2187,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
 }
 
 // Encodes normalized usage into Responses usage JSON.
-fn encode_responses_usage(usage: &Usage) -> Value {
+pub(super) fn encode_responses_usage(usage: &Usage) -> Value {
     let input_tokens = usage.input_tokens.unwrap_or(0)
         + usage.cached_input_tokens().unwrap_or(0)
         + usage.cache_creation_input_tokens().unwrap_or(0);
@@ -1476,16 +2195,22 @@ fn encode_responses_usage(usage: &Usage) -> Value {
     // upstream that reports no cache or reasoning breakdown means zero, not "unknown"; omitting
     // them instead yields a payload that fails to deserialize into the OpenAI SDK's
     // ResponseUsage, which types both as non-optional.
-    json!({
-        "input_tokens": input_tokens,
-        "output_tokens": usage.output_tokens.unwrap_or(0),
-        "total_tokens": usage
-            .total_tokens
-            .or_else(|| Some(input_tokens + usage.output_tokens.unwrap_or(0)))
-            .unwrap_or(0),
-        "input_tokens_details": {"cached_tokens": usage.cached_input_tokens().unwrap_or(0)},
-        "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens.unwrap_or(0)},
-    })
+    crate::codecs::common::encode_usage_metadata(
+        json!({
+            "input_tokens": input_tokens,
+            "output_tokens": usage.output_tokens.unwrap_or(0),
+            "total_tokens": usage
+                .total_tokens
+                .or_else(|| Some(input_tokens + usage.output_tokens.unwrap_or(0)))
+                .unwrap_or(0),
+            "input_tokens_details": {
+                "cached_tokens": usage.cached_input_tokens().unwrap_or(0),
+                "cache_write_tokens": usage.cache_creation_input_tokens().unwrap_or(0),
+            },
+            "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens.unwrap_or(0)},
+        }),
+        usage,
+    )
 }
 
 /// Re-emits captured request extensions that the Responses format accepts.
@@ -1500,8 +2225,10 @@ fn copy_responses_request_extensions(
     extensions: &Map<String, Value>,
 ) {
     for field in [
+        "include",
         "metadata",
         "parallel_tool_calls",
+        "previous_response_id",
         "prompt_cache_key",
         "prompt_cache_retention",
         "safety_identifier",

@@ -5,9 +5,11 @@
 
 pub mod anthropic;
 pub(crate) mod common;
+pub mod media;
 pub mod openai_chat;
 pub mod responses;
 pub mod stream;
+mod structured_output;
 
 use serde_json::Value;
 

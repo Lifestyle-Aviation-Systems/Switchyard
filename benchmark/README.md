@@ -3,6 +3,8 @@
 
 # Harbor Benchmarks
 
+For recorded results and their routing configs, see [Benchmarks](../docs/benchmarks.md).
+
 Use this guide to run Harbor Terminal-Bench Lite from a fresh Switchyard clone.
 It covers the two smoke paths most people need first:
 
@@ -12,6 +14,12 @@ It covers the two smoke paths most people need first:
 Both paths use the same generated dataset, task proxy, pinned agent versions, and run artifact
 layout. Passing `--server-config` starts the Rust server; omitting it disables Switchyard and points
 Harbor directly at the upstream provider.
+
+For a small automated MMLU-Redux example using NeMo Gym instead of Harbor, see
+[Evaluate Switchyard routing with NeMo Gym](nemo_gym/README.md).
+
+For task-level decision-model routing, see the
+[Jev routing profile](routing-profiles/tb21-jev-opus-glm.toml).
 
 ## Prerequisites
 
@@ -264,6 +272,30 @@ bash benchmark/run-baseline.sh \
 Tune `--n-concurrent` for your machine and provider quota. Use `--task-id`, `--task-list-file`, or
 `--n-tasks` for subsets.
 
+### Run with the pi coding agent
+
+```bash
+bash benchmark/run-baseline.sh \
+  --harbor-path benchmark/datasets/openthoughts-tblite-closed-book \
+  --server-config benchmark/server-configs/tb-lite-llm-classifier-opus-kimi-gemini.toml \
+  --agent pi \
+  --model switchyard \
+  --reasoning-effort high \
+  --harbor-extra --ae --harbor-extra PI_CONTEXT_WINDOW=200000 \
+  --harbor-extra --ae --harbor-extra PI_MAX_OUTPUT_TOKENS=32000 \
+  --n-concurrent 8 \
+  --max-retries 2
+```
+
+With `--server-config`, the script passes the model label `switchyard/<route>` to Harbor's pi
+agent. The patched agent then writes `~/.pi/agent/models.json` inside the task container. That file
+defines a `switchyard` provider that points at `OPENAI_BASE_URL` and uses the `openai-completions`
+API. The agent environment variables `PI_CONTEXT_WINDOW` and `PI_MAX_OUTPUT_TOKENS` set
+`contextWindow` and `maxTokens` on that model entry. When they are unset, pi uses its defaults of
+128000 and 16384. `--reasoning-effort` sets pi's `--thinking` level, so pass one of `off`,
+`minimal`, `low`, `medium`, `high`, or `xhigh`. Without `--server-config`, pass pi's own provider
+label as `--model`, for example `openrouter/openai/gpt-5.5`.
+
 ## Inspect A Run
 
 Run directories are created under `benchmark/tb_runs/`. The most useful artifacts are:
@@ -301,6 +333,99 @@ SWITCHYARD_DOCKER_BUILD=0 bash benchmark/run-baseline.sh ...
 ```
 
 Only reuse the image when you know it already contains the current Rust `switchyard-server` binary.
+
+## DeepSWE v1.1
+
+Run Codex on a DeepSWE task in Docker with Harbor and route its Responses requests
+through your local Switchyard server.
+
+From the Switchyard repo root, check out the dataset and select a task.
+
+```bash
+git clone https://github.com/datacurve-ai/deep-swe benchmark/datasets/deep-swe
+git -C benchmark/datasets/deep-swe checkout 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea
+task=benchmark/datasets/deep-swe/tasks/anko-default-function-arguments
+```
+
+### Start Switchyard
+
+Use your strategy config or adapt the [single-model example](server-configs/deepswe-single.toml).
+Set the client's `base_url`, `format`, and `api_key_env` for your provider and the
+target's `id` for your model. In a second terminal on the Linux Docker host, export
+the configured key and bind the server to the Docker bridge to limit access to the route.
+
+```bash
+config=benchmark/server-configs/deepswe-single.toml
+cargo install --locked --path crates/switchyard-server
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+switchyard-server --config "$config" --host "$bridge" --port 8080
+```
+
+### Run Codex through Switchyard with Harbor
+
+Docker's Linux kernel needs `nft_fib_inet` support. On ARM, enable amd64 emulation
+and pull the task's `environment.docker_image` with `docker pull --platform linux/amd64`.
+
+In the first terminal, point Codex at the bridge URL. Replace `deepswe-single`
+with your route ID if you selected a different config.
+
+```bash
+uv venv --python 3.12 benchmark/.venv
+uv pip install --python benchmark/.venv/bin/python 'harbor==0.26.0'
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+OPENAI_API_KEY=unused benchmark/.venv/bin/harbor run --env docker -p "$task" -a codex \
+  -m openai/deepswe-single --base-url "http://$bridge:8080/v1" \
+  --ak version=0.154.0 --ak web_search=disabled --effort max
+```
+
+The [qualification settings](DEEPSWE_V11_QUALIFICATION.md)
+list the routing profiles used for the [published results](../docs/benchmarks.md#deepswe).
+For a direct baseline, substitute the provider's Responses URL, model ID and key.
+
+For closed-book runs, also block hosted web tools at the gateway. To run fully
+offline, configure Switchyard to use a local model and stage the dependencies below.
+
+<details>
+<summary>Offline setup</summary>
+
+While connected, run the oracle once to cache the Docker images. It uses the
+reference solution and needs no API key. Expect reward 1 in `verifier/reward.json`.
+
+```bash
+benchmark/.venv/bin/harbor run --env docker -p "$task" -a oracle
+```
+
+Stage the Codex binaries on the Docker host.
+
+```bash
+bundle_dir=$(mktemp -d "$PWD/benchmark/datasets/codex.XXXXXX")
+archive=$(npm pack --silent --pack-destination "$bundle_dir" '@openai/codex@0.154.0-linux-x64')
+tar -xzf "$bundle_dir/$archive" -C "$bundle_dir"
+dist="$bundle_dir/package/vendor/x86_64-unknown-linux-musl"
+mounts=$(jq -cn --arg d "$dist" '[
+  {type:"bind", source:($d+"/bin/codex"), target:"/usr/local/bin/codex", read_only:true},
+  {type:"bind", source:($d+"/codex-path/rg"), target:"/usr/local/bin/rg", read_only:true}
+]')
+```
+
+Add `--ak skip_install=true --mounts "$mounts"` to the Codex command.
+
+</details>
+
+### Use Pier with the same route
+
+For [Pier](https://github.com/datacurve-ai/pier) 0.3.1, start Switchyard with
+`--port 443` in the [server command above](#start-switchyard). Pier's proxy allows
+ports 80 and 443. Binding port 443 on Linux may require `CAP_NET_BIND_SERVICE`.
+
+```bash
+uv tool install --python 3.12 --with 'harbor==0.23.0' 'datacurve-pier==0.3.1'
+bridge=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+pier run -p "$task" --agent codex --model openai/deepswe-single \
+  --ae OPENAI_BASE_URL="http://$bridge:443/v1" --ae OPENAI_API_KEY=unused
+```
+
+For the full corpus, replace `"$task"` with `benchmark/datasets/deep-swe/tasks`.
 
 ## Troubleshooting
 

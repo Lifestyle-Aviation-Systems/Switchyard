@@ -3,8 +3,10 @@
 
 use crate::Result;
 use crate::core::algorithm::Driver;
+use crate::core::classifier::Score;
+use crate::core::state::State;
 use async_trait::async_trait;
-use switchyard_protocol::{AggLlmResponse, ModelId, Request};
+use switchyard_protocol::{AggLlmResponse, Category, ModelId, Request};
 
 /// An event observed by the algorithm. Events are consumed by [`Processor`] to mutate state.
 ///
@@ -17,9 +19,9 @@ pub enum Event<'a> {
         /// The request, rewritable in place.
         request: &'a mut Request,
         /// Offered so a processor can consult a model before the cascade runs.
-        driver: Option<&'a Driver>,
+        driver: &'a Driver,
     },
-    /// A routing decision paired with the request that produced it.
+    /// The final routing decision, after processors have revised the classifier's pick.
     ///
     /// The request is rewritable: a processor may add instructions or notes here that
     /// are bound to the routing outcome (e.g. a model-specific system prompt).
@@ -28,6 +30,10 @@ pub enum Event<'a> {
         request: &'a mut Request,
         /// The model selected for `request`.
         selected_model_id: &'a ModelId,
+        /// The selected model's fallback category, if the pick names one.
+        category: Option<Category>,
+        /// Offered so a processor can inspect the runtime model categories.
+        driver: &'a Driver,
     },
     /// A buffered response received back from a model.
     ModelResponse(&'a AggLlmResponse),
@@ -35,19 +41,28 @@ pub enum Event<'a> {
 
 /// Collects events as the algorithm runs and mutates the composition's state.
 #[async_trait]
-pub trait Processor<S = ()>: Send + Sync {
+pub trait Processor: Send + Sync {
     /// Process an event, accumulating facts into `state`. Request-bearing events
     /// ([`Event::Request`], [`Event::Decision`]) may also be rewritten in place.
-    async fn process(&self, state: &mut S, event: Event<'_>) -> Result<()>;
+    async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()>;
+
+    /// May change the target and fallback category before any processor sees
+    /// [`Event::Decision`]. Only unserved, unlocked picks reach this hook.
+    fn revise_pick(&self, _state: &State, _request: &Request, _driver: &Driver, _pick: &mut Score) {
+    }
+
+    /// Whether the processor needs the session's completed calls in [`State::session`].
+    fn tracks_calls(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::core::state::StateValue;
+    use crate::core::testing::empty_driver;
     use switchyard_protocol::{text_request, text_response};
-
-    type TestState = HashMap<&'static str, u32>;
 
     /// The key each event variant tallies under.
     fn event_key(event: &Event<'_>) -> &'static str {
@@ -59,17 +74,22 @@ mod tests {
     }
 
     /// Reads a count, treating a missing key as zero.
-    fn count(state: &TestState, key: &'static str) -> u32 {
-        state.get(key).copied().unwrap_or_default()
+    fn count(state: &State, key: &'static str) -> u32 {
+        match state.extra.get(key) {
+            Some(StateValue::Count(n)) => *n,
+            _ => 0,
+        }
     }
 
     /// Tallies each event variant under its own key.
     struct CountingProcessor;
 
     #[async_trait]
-    impl Processor<TestState> for CountingProcessor {
-        async fn process(&self, state: &mut TestState, event: Event<'_>) -> Result<()> {
-            *state.entry(event_key(&event)).or_default() += 1;
+    impl Processor for CountingProcessor {
+        async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
+            let key = event_key(&event);
+            let next = count(state, key) + 1;
+            state.extra.insert(key.to_string(), StateValue::Count(next));
             Ok(())
         }
     }
@@ -85,7 +105,7 @@ mod tests {
     #[tokio::test]
     async fn processor_tallies_each_event_variant_into_state() -> Result<()> {
         let processor = CountingProcessor;
-        let mut state = TestState::default();
+        let mut state = State::default();
         let mut req = request();
         let response = text_response(None, "ok");
         let selected_model_id = ModelId::from("test/model");
@@ -95,7 +115,7 @@ mod tests {
                 &mut state,
                 Event::Request {
                     request: &mut req,
-                    driver: None,
+                    driver: &empty_driver(),
                 },
             )
             .await?;
@@ -108,6 +128,8 @@ mod tests {
                 Event::Decision {
                     request: &mut req,
                     selected_model_id: &selected_model_id,
+                    category: None,
+                    driver: &empty_driver(),
                 },
             )
             .await?;
@@ -120,7 +142,7 @@ mod tests {
     #[tokio::test]
     async fn process_accumulates_state_across_repeated_events() -> Result<()> {
         let processor = CountingProcessor;
-        let mut state = TestState::default();
+        let mut state = State::default();
         let mut req = request();
 
         for _ in 0..3 {
@@ -129,7 +151,7 @@ mod tests {
                     &mut state,
                     Event::Request {
                         request: &mut req,
-                        driver: None,
+                        driver: &empty_driver(),
                     },
                 )
                 .await?;
@@ -144,7 +166,7 @@ mod tests {
 
     #[async_trait]
     impl Processor for RewritingProcessor {
-        async fn process(&self, _state: &mut (), event: Event<'_>) -> Result<()> {
+        async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
             match event {
                 Event::Request { request, .. } | Event::Decision { request, .. } => {
                     request.llm_request.model = Some("rewritten".to_string());
@@ -157,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn processor_rewrites_the_request_in_place() -> Result<()> {
-        let mut state = ();
+        let mut state = State::default();
         let mut req = request();
         assert_eq!(req.model_id(), Some("auto".into()));
 
@@ -166,7 +188,7 @@ mod tests {
                 &mut state,
                 Event::Request {
                     request: &mut req,
-                    driver: None,
+                    driver: &empty_driver(),
                 },
             )
             .await?;

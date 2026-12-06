@@ -57,6 +57,7 @@ impl RoutedLlmClient for EchoClient {
             return Ok(Response {
                 llm_response: LlmResponse::Stream(Box::pin(futures::stream::iter(events))),
                 metadata: None,
+                upstream_headers: http::HeaderMap::new(),
             });
         }
         Ok(Response {
@@ -68,10 +69,12 @@ impl RoutedLlmClient for EchoClient {
                         text: COMPLETION.to_string(),
                     }],
                     stop_reason: Some(StopReason::EndTurn),
+                    url_citations: Vec::new(),
                 }],
                 ..switchyard_protocol::AggLlmResponse::default()
             }),
             metadata: None,
+            upstream_headers: http::HeaderMap::new(),
         })
     }
 }
@@ -165,6 +168,7 @@ async fn opting_in_captures_request_and_response_content() -> Result<(), LibsyEr
             Arc::new(SingleCallAlgo(model.to_string())),
             ClientRouter::single(Arc::new(EchoClient)),
             request(model),
+            Arc::new(switchyard_libsy::RuntimeModels::default()),
             None,
         )
         .await?;

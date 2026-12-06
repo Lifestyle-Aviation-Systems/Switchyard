@@ -152,6 +152,7 @@ fn part(block: &ContentBlock) -> Value {
         ContentBlock::File { source } => file_part(source),
         // The provider block is kept out: it is unnormalized provider JSON of
         // unbounded size, and its wire format is the useful part here.
+        ContentBlock::Mcp(_) => json!({"type": "mcp"}),
         ContentBlock::Unknown { provider, .. } => {
             json!({"type": "unknown", "provider": provider.as_str()})
         }
@@ -262,6 +263,7 @@ mod tests {
             messages: vec![
                 Message {
                     role: Role::Assistant,
+                    phase: None,
                     content: vec![ContentBlock::ToolCall(ToolCall {
                         id: "call_1".to_string(),
                         name: "lookup".to_string(),
@@ -270,6 +272,7 @@ mod tests {
                 },
                 Message {
                     role: Role::Tool,
+                    phase: None,
                     content: vec![ContentBlock::ToolResult(ToolResult {
                         tool_call_id: "call_1".to_string(),
                         content: vec![ContentBlock::Text {
@@ -311,6 +314,7 @@ mod tests {
         let request = LlmRequest {
             messages: vec![Message {
                 role: Role::User,
+                phase: None,
                 content: vec![
                     ContentBlock::Image {
                         source: ImageSource::Base64 {
@@ -345,6 +349,7 @@ mod tests {
     #[test]
     fn outputs_carry_their_finish_reason() {
         let outputs = vec![ResponseOutput {
+            url_citations: Vec::new(),
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "answer".to_string(),

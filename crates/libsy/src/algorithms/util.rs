@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod affinity;
+pub(crate) mod buffered_response;
+pub(crate) mod cache_aware;
 pub(crate) mod classifier_contract;
 pub mod escalation;
 pub(crate) mod llm_judge;
@@ -13,6 +15,7 @@ pub(crate) mod target_selector;
 #[cfg(test)]
 pub(crate) mod tier_fixtures;
 pub(crate) mod tool_signals;
+pub(crate) mod transcript;
 
 use switchyard_protocol::ModelId;
 
@@ -23,6 +26,8 @@ pub(crate) fn decisive(target: &ModelId) -> Classification {
     Classification::Scores(vec![Score {
         target: target.clone(),
         confidence: 1.0,
+        category: None,
+        target_locked: false,
     }])
 }
 

@@ -182,6 +182,29 @@ impl LlmResponse {
     }
 }
 
+/// An encrypted reasoning detail that names its provider item id but carries no payload yet.
+fn is_reasoning_id_announcement(detail: &Value) -> bool {
+    detail.get("type").and_then(Value::as_str) == Some("reasoning.encrypted")
+        && detail.get("data").is_none()
+}
+
+/// Appends a reasoning detail to an accumulated block. A Responses stream decoder announces a
+/// reasoning item's provider id (`{"type": "reasoning.encrypted", "id"}`) before the payload
+/// arrives; the payload detail then replaces that announcement so history holds one detail.
+fn push_reasoning_detail(details: &mut Vec<Value>, detail: Value) {
+    if detail.get("type").and_then(Value::as_str) == Some("reasoning.encrypted")
+        && let Some(id) = detail.get("id").and_then(Value::as_str)
+        && let Some(announcement) = details.iter_mut().find(|existing| {
+            is_reasoning_id_announcement(existing)
+                && existing.get("id").and_then(Value::as_str) == Some(id)
+        })
+    {
+        *announcement = detail;
+        return;
+    }
+    details.push(detail);
+}
+
 impl AggLlmResponse {
     /// Converts a fully-buffered response into a synthetic chunk stream.
     ///
@@ -191,7 +214,7 @@ impl AggLlmResponse {
     ///
     /// This conversion is lossy: only text, reasoning, and tool-call content has
     /// a synthetic chunk representation. Refusals, tool results, media, files,
-    /// unknown blocks, response extensions, and preservation metadata are omitted.
+    /// MCP activity, unknown blocks, response extensions, and preservation metadata are omitted.
     pub fn into_stream(self) -> LlmResponseStream {
         let mut chunks: Vec<LlmResponseChunk> = Vec::new();
         chunks.push(LlmResponseChunk::MessageStart {
@@ -232,8 +255,7 @@ impl AggLlmResponse {
                         });
                         tool_call_index += 1;
                     }
-                    // Other variants (Image, ToolResult, Refusal, etc.) don't have
-                    // a streaming chunk representation and don't appear in assistant outputs.
+                    // Other variants, including backend MCP activity, have no synthetic chunks.
                     _ => {}
                 }
             }
@@ -263,6 +285,7 @@ fn push_checked_chunk(
         LlmResponseChunk::StreamError { message } => Err(LlmClientError::UpstreamHttp {
             status: MID_STREAM_UPSTREAM_STATUS,
             body: message,
+            headers: Box::default(),
         }),
         chunk => {
             accumulator.push(chunk);
@@ -274,7 +297,7 @@ fn push_checked_chunk(
 /// One provider-neutral streaming response chunk.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LlmResponseChunk {
-    /// Starts a response message.
+    /// Starts a response message, or fills in identity first supplied by a later frame.
     MessageStart {
         /// Provider response identifier.
         id: Option<String>,
@@ -393,7 +416,9 @@ impl ResponseAccumulator {
                     .push_str(&text);
             }
             LlmResponseChunk::ReasoningDetailsDelta { details, text, .. } => {
-                self.reasoning_details.extend(details);
+                for detail in details {
+                    push_reasoning_detail(&mut self.reasoning_details, detail);
+                }
                 if !text.is_empty() {
                     self.reasoning
                         .get_or_insert_with(String::new)
@@ -433,7 +458,12 @@ impl ResponseAccumulator {
             content.push(ContentBlock::Reasoning {
                 text: self.reasoning.unwrap_or_default(),
                 signature: None,
-                details: self.reasoning_details,
+                // An announcement whose payload never arrived is a stream-level hint only.
+                details: self
+                    .reasoning_details
+                    .into_iter()
+                    .filter(|detail| !is_reasoning_id_announcement(detail))
+                    .collect(),
             });
         }
         if !self.text.is_empty() {
@@ -452,6 +482,7 @@ impl ResponseAccumulator {
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content,
+                url_citations: Vec::new(),
                 stop_reason: self.stop_reason,
             }],
             usage: self.usage,
@@ -475,7 +506,9 @@ fn stop_reason_from_str(reason: Option<&str>) -> StopReason {
     match reason {
         Some("length" | "max_tokens") => StopReason::MaxTokens,
         Some("tool_calls" | "function_call" | "tool_use") => StopReason::ToolUse,
-        Some("content_filter") => StopReason::ContentFilter,
+        // Anthropic spells a content-policy stop `refusal`; the buffered codec
+        // already maps it (anthropic/buffered.rs, map_anthropic_stop_reason).
+        Some("content_filter" | "refusal") => StopReason::ContentFilter,
         Some("stop" | "end_turn" | "stop_sequence") | None => StopReason::EndTurn,
         Some(_) => StopReason::Unknown,
     }
@@ -530,6 +563,33 @@ mod tests {
                 text: "Hello".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn stop_reason_spellings_normalize_the_same_streamed_as_buffered() {
+        // A stop reason has to mean the same thing whether the response arrived
+        // buffered or was folded out of a stream. The expectations here are the
+        // ones the codecs apply to a buffered body.
+        for (reason, expected) in [
+            ("length", StopReason::MaxTokens),
+            ("max_tokens", StopReason::MaxTokens),
+            ("tool_calls", StopReason::ToolUse),
+            ("tool_use", StopReason::ToolUse),
+            ("content_filter", StopReason::ContentFilter),
+            ("refusal", StopReason::ContentFilter),
+            ("stop", StopReason::EndTurn),
+            ("end_turn", StopReason::EndTurn),
+        ] {
+            let agg = fold(vec![LlmResponseChunk::MessageStop {
+                reason: Some(reason.to_string()),
+            }]);
+
+            assert_eq!(
+                agg.outputs.first().and_then(|output| output.stop_reason),
+                Some(expected),
+                "stop reason {reason:?}"
+            );
+        }
     }
 
     #[test]
@@ -672,6 +732,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "hello".to_string(),
                 }],
+                url_citations: Vec::new(),
                 stop_reason: Some(StopReason::EndTurn),
             }],
             usage: Usage {
@@ -706,6 +767,7 @@ mod tests {
                     signature: None,
                     details: details.clone(),
                 }],
+                url_citations: Vec::new(),
                 stop_reason: Some(StopReason::EndTurn),
             }],
             ..AggLlmResponse::default()

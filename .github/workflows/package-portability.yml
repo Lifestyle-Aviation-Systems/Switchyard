@@ -8,6 +8,8 @@ on:
       - "pyproject.toml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
       - "crates/**"
       - "switchyard/**"
       - "switchyard_rust/**"
@@ -19,10 +21,17 @@ on:
       - "pyproject.toml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
       - "crates/**"
       - "switchyard/**"
       - "switchyard_rust/**"
   workflow_dispatch:
+
+# Cancel superseded PR runs; keep push and manual runs independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -37,25 +46,29 @@ jobs:
   wheel:
     name: Wheel (linux-x86_64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       - name: Build manylinux x86_64 wheel
         shell: bash
         run: |
           set -euxo pipefail
           docker run --rm \
             -e MATURIN_VERSION="${MATURIN_VERSION}" \
+            -e CARGO_HOME=/tmp/switchyard-cargo \
+            -e RUSTUP_HOME=/tmp/switchyard-rustup \
             -v "${GITHUB_WORKSPACE}:/io" \
             -w /io \
             "quay.io/pypa/manylinux2014_x86_64" \
             /bin/bash -lc '
               set -euxo pipefail
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-              source "${HOME}/.cargo/env"
-              PYTHON=/opt/python/cp310-cp310/bin/python
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+              source "${CARGO_HOME}/env"
+              cargo --version
+              PYTHON=/opt/python/cp312-cp312/bin/python
               "${PYTHON}" -m pip install --upgrade pip
               "${PYTHON}" -m pip install "maturin==${MATURIN_VERSION}"
               "${PYTHON}" -m maturin build \
@@ -65,7 +78,7 @@ jobs:
                 --out dist \
                 --interpreter "${PYTHON}"
             '
-      - name: Smoke install wheel on Python 3.10
+      - name: Smoke install wheel on Python 3.12
         shell: bash
         run: |
           python -m pip install --upgrade pip

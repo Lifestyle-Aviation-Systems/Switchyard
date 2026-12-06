@@ -73,6 +73,18 @@ fn embedded_preservation_roundtrips_requests_for_every_source_target_pair_exactl
                 })
                 .body;
 
+            let expected_temperature = match (source, target) {
+                (WireFormat::AnthropicMessages, WireFormat::AnthropicMessages) => Some(0.2),
+                (WireFormat::AnthropicMessages, _) => Some(0.4),
+                (_, WireFormat::AnthropicMessages) => None,
+                _ => Some(0.2),
+            };
+            assert_eq!(
+                translated.get("temperature"),
+                expected_temperature.map(Value::from).as_ref(),
+                "request {source:?} -> {target:?} temperature"
+            );
+
             if source == target {
                 assert_eq!(translated, original, "request {source:?} self-translation");
             } else {
@@ -304,7 +316,7 @@ fn request_fixture(format: WireFormat) -> Value {
                         },
                         {
                             "type": "file",
-                            "file": {"file_id": "file_123"}
+                            "file": {"file_data": "aGVsbG8=", "filename": "notes.txt"}
                         },
                         {
                             "type": "vendor_block",
@@ -470,7 +482,8 @@ fn request_fixture(format: WireFormat) -> Value {
                         },
                         {
                             "type": "input_file",
-                            "file": {"file_id": "file_123"}
+                            "file_data": "aGVsbG8=",
+                            "filename": "notes.txt"
                         },
                         {
                             "type": "vendor_block",

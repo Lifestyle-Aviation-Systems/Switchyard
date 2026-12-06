@@ -61,15 +61,20 @@ stamp every request of one evaluation with it, sub-agents included, so the
 budget means "reviews for this task" even behind a gateway shared by many
 tasks — then the session id resolved from harness headers (such as
 `x-switchyard-session-id`), and one scope per server when neither is present.
-Failed consults refund the budget and count toward a separate cap of 3, which
-bounds consult latency against a down advisor. An unparseable verdict also
-refunds and passes the turn through as APPROVE.
+A failed advisor call refunds the review budget. An unparseable verdict also
+refunds the budget and passes the turn through. Both count toward a separate
+limit of three failures in the same scope. After the third failure, later
+requests in that scope return the executor's answer without review, even with
+`fail_open = false`. If the gate evicts that scope at its 1,024-scope limit,
+the failure count resets and reviews can resume.
 
 Long sessions are truncated middle-out before the consult: the transcript keeps
 the task statement at the start and the most recent work at the end, marked
 `...<middle of the conversation truncated>...`, capped at
-`transcript_max_chars`. With `fail_open = true` (default) any advisor failure
-degrades to APPROVE; `fail_open = false` surfaces it as a server error instead.
+`transcript_max_chars`. `fail_open` (default `true`) lets the buffered executor
+turn through when the advisor call fails after its client's retries or deadline,
+and `/v1/stats` counts the failure under `advisor_gate.consult_failures`. With
+`fail_open = false` the request stops with a server error instead.
 
 Gate behavior is observable at `/v1/stats` under `advisor_gate`: verdicts by
 trigger, consult failures by reason, and REDO-discarded turns with their token
@@ -109,7 +114,7 @@ gate_min_tool_results = 3
 | `advisor_max_tokens` | `2048` | Output cap for each advisor consult. |
 | `advisor_temperature` | unset | Sampling temperature for consults; omitted when unset. |
 | `transcript_max_chars` | `200000` | Middle-out cap on the serialized transcript (~50k tokens). |
-| `fail_open` | `true` | Advisor failure passes the turn through instead of erroring. |
+| `fail_open` | `true` | If an advisor call fails, return the executor's answer (`true`) or a server error (`false`). After three failures in the same scope, both settings skip review. |
 | `reviewer_system_prompt` | built-in | Overrides the APPROVE/REDO reviewer contract. |
 | `redo_feedback_prefix` | built-in | Overrides the prefix injected before a REDO plan. |
 
@@ -130,3 +135,5 @@ already frontier-class, benchmark
 [stage-router routing](stage_router_routing.md) first; reach for the advisor
 gate when the executor is markedly weaker than the best model you can call, or
 when you need a review trail rather than a model swap.
+
+To compare candidate values on your workload, see [Tuning](../tuning/index.md).
