@@ -5412,3 +5412,40 @@ fn openai_chat_decodes_nested_reasoning_effort_fallback() -> TestResult {
     assert_eq!(request.reasoning.effort.as_deref(), Some("low"));
     Ok(())
 }
+
+#[test]
+fn chat_image_video_and_audio_parts_survive_a_target_rebuild() -> TestResult {
+    let image =
+        json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+    let video =
+        json!({"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXA="}});
+    let audio = json!({"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}});
+    let body = json!({"model":"route", "messages":[{"role":"user","content":[
+        {"type":"text","text":"Describe these."}, image, video, audio,
+    ]}]});
+    let mut request = decode_request(WireFormat::OpenAiChat, &body)?;
+    // The router rewrites the model and drops the original body before re-encoding.
+    prepare_request_for_target(&mut request, &"target".into());
+    request.preservation = Default::default();
+    let chat = encode_request(&request, WireFormat::OpenAiChat)?;
+    let content = chat["messages"][0]["content"]
+        .as_array()
+        .ok_or("content is not an array")?;
+    let types: Vec<&str> = content
+        .iter()
+        .filter_map(|part| part["type"].as_str())
+        .collect();
+    assert_eq!(types, ["text", "image_url", "video_url", "input_audio"]);
+    assert_eq!(
+        content[1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+    assert_eq!(
+        content[2]["video_url"]["url"],
+        "data:video/mp4;base64,AAAAIGZ0eXA="
+    );
+    assert_eq!(content[3]["input_audio"]["data"], "UklGRg==");
+    assert_eq!(content[3]["input_audio"]["format"], "wav");
+    assert_eq!(chat["model"], "target");
+    Ok(())
+}
