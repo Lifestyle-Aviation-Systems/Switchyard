@@ -71,6 +71,20 @@ pub enum ClassifierPolicyConfig {
     },
 }
 
+/// How far a custom or direct `llm_classifier` route may fail over after the routed
+/// group's models are exhausted.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackScope {
+    /// Try the rest of the routed group, then the remaining models in `models.any`.
+    #[default]
+    Any,
+    /// Try only the rest of the routed group, then return the error. Use when a group was
+    /// chosen because the request must stay on that class of model (for example a
+    /// self-hosted model for sensitive data).
+    Group,
+}
+
 /// Which of the four `llm_classifier` behaviors a route uses.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +117,7 @@ enum LlmClassifierModeConfig {
         models: CategoryModelConfig,
         default_target: Category,
         config: DirectClassifierConfig,
+        group_scoped_fallback: bool,
     },
 }
 
@@ -175,6 +190,7 @@ struct CustomClassifierRouteConfig {
     judge_max_images: Option<usize>,
     max_output_tokens: u64,
     judge_deadline_ms: Option<u64>,
+    group_scoped_fallback: bool,
 }
 
 /// Runtime model groups for a custom classifier, keyed by group name.
@@ -344,6 +360,9 @@ pub struct LlmClassifierRouteConfig {
     pub response_schema: Option<String>,
     /// Custom mode: how to read the chosen target out of the verdict.
     pub policy: Option<ClassifierPolicyConfig>,
+    /// Custom and direct modes: whether failover may leave the routed group. Defaults to
+    /// `any`; `group` never falls through to models outside the chosen group.
+    pub fallback_scope: Option<FallbackScope>,
 }
 
 /// Routing policy applied only to delegated sub-agent work, nested inside a
@@ -1441,6 +1460,14 @@ fn subagent_runtime_model_names(
         }
     }
 }
+fn selected_mode_hint(mode: Option<ClassifierMode>, has_escalation: bool) -> ClassifierMode {
+    match (mode, has_escalation) {
+        (Some(mode), _) => mode,
+        (None, true) => ClassifierMode::Escalation,
+        (None, false) => ClassifierMode::Capability,
+    }
+}
+
 impl LlmClassifierRouteConfig {
     pub(crate) fn classifier_mode(&self) -> ClassifierMode {
         let default = if self.escalation.is_some() {
@@ -1478,7 +1505,20 @@ impl LlmClassifierRouteConfig {
             default_target,
             response_schema,
             policy,
+            fallback_scope,
         } = self;
+
+        if fallback_scope.is_some()
+            && !matches!(
+                selected_mode_hint(*mode, escalation.is_some()),
+                ClassifierMode::Custom | ClassifierMode::Direct
+            )
+        {
+            return Err(AlgorithmConfigError::new(format!(
+                "llm_classifier route {route_name}: fallback_scope requires mode custom or direct"
+            )));
+        }
+        let group_scoped_fallback = *fallback_scope == Some(FallbackScope::Group);
 
         let selected_mode = match (mode, escalation.is_some()) {
             (Some(mode), _) => *mode,
@@ -1665,6 +1705,7 @@ impl LlmClassifierRouteConfig {
                         judge_max_images: *judge_max_images,
                         max_output_tokens: *max_output_tokens,
                         judge_deadline_ms: *judge_deadline_ms,
+                        group_scoped_fallback,
                     },
                 ))
             }
@@ -1707,6 +1748,7 @@ impl LlmClassifierRouteConfig {
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
                     },
+                    group_scoped_fallback,
                 })
             }
         }
@@ -1951,15 +1993,18 @@ fn build_algorithm(
                         default_target: config.default_target,
                         config: classifier_config,
                     })
+                    .map(|c| c.with_group_scoped_fallback(config.group_scoped_fallback))
                 }
                 LlmClassifierModeConfig::Direct {
                     default_target,
                     config,
+                    group_scoped_fallback,
                     ..
                 } => LlmTaskClassifier::new(LlmClassifierConfig::Direct {
                     default_target,
                     config,
-                }),
+                })
+                .map(|c| c.with_group_scoped_fallback(group_scoped_fallback)),
             }
             .map_err(|error| {
                 AlgorithmConfigError::with_source(

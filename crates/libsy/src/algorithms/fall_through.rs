@@ -58,6 +58,10 @@ pub struct FallThrough {
     classifiers: Vec<Arc<dyn Classifier>>,
     session_states: Option<Arc<SessionStates>>,
     cleanup_started: Once,
+    /// When set, fallback candidates come only from the category the decision was drawn
+    /// from; the rest of the runtime targets (`any`) are never tried. See
+    /// [`FallThrough::with_group_scoped_fallback`].
+    group_scoped_fallback: bool,
 }
 
 impl FallThrough {
@@ -69,6 +73,7 @@ impl FallThrough {
             classifiers: Vec::new(),
             session_states: None,
             cleanup_started: Once::new(),
+            group_scoped_fallback: false,
         }
     }
 
@@ -80,7 +85,21 @@ impl FallThrough {
             classifiers: Vec::new(),
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
             cleanup_started: Once::new(),
+            group_scoped_fallback: false,
         }
+    }
+
+    /// Confines failover to the category the decision was drawn from.
+    ///
+    /// By default a failed call falls through the rest of the chosen category and then every
+    /// other runtime target. With this set, the candidate list stops after the chosen
+    /// category, so a route that picked a group for data that must stay on one class of
+    /// model (for example a self-hosted model for sensitive data) returns the error instead
+    /// of failing over to a model outside that group. A decision without a category gets no
+    /// fallback candidates.
+    pub fn with_group_scoped_fallback(mut self, enabled: bool) -> Self {
+        self.group_scoped_fallback = enabled;
+        self
     }
 
     /// Sets the stable, low-cardinality telemetry name for this composition.
@@ -165,9 +184,22 @@ impl FallThrough {
                 // alternatives to the model the classifier picked, in the order it ranked
                 // them. Every other runtime target follows as a last resort, so a route
                 // whose category holds one model still fails over to the other tier.
-                let chosen = driver.models_for(score.category.as_ref().unwrap_or(&Category::Any));
                 let mut fallback_models: Vec<ModelId> = Vec::new();
-                for candidate in chosen.iter().chain(driver.models_for(&Category::Any)) {
+                let candidates: Vec<&ModelId> = if self.group_scoped_fallback {
+                    score
+                        .category
+                        .as_ref()
+                        .map(|category| driver.models_for(category).iter().collect())
+                        .unwrap_or_default()
+                } else {
+                    let chosen =
+                        driver.models_for(score.category.as_ref().unwrap_or(&Category::Any));
+                    chosen
+                        .iter()
+                        .chain(driver.models_for(&Category::Any))
+                        .collect()
+                };
+                for candidate in candidates {
                     if *candidate != target && !fallback_models.contains(candidate) {
                         fallback_models.push(candidate.clone());
                     }

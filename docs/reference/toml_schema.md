@@ -445,6 +445,7 @@ how one route chooses between more than two models.
 | `classify_trigger` | No | `every_request` | When the judge runs. `every_request` judges every request, tool continuations included. `user_turn` judges each new user message and retains that target across intervening tool calls only when requests carry a session ID; without a session ID, it behaves like `every_request`. `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | No | `false` | Retains the target against a hash of the first user message when a request carries no session ID. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
 | `recent_turn_window` | No | unset | When unset, the judge sees the opening task and latest user follow-up, when present. When set, it also sees trailing turns. |
+| `fallback_scope` | No | `any` | `any` tries the rest of the routed group, then the remaining models in `models.any`. `group` tries only the rest of the routed group, then returns the error. `group` also applies when `default_target` is used. |
 
 The selected JSON label must name a configured group. A label naming a target
 rather than a group, or a group you did not configure, falls back to
@@ -464,6 +465,7 @@ Direct mode asks a decision target to select one model group. See
 | `default_target` | Yes | — | Option used when the decision call fails or returns a choice that is not an option. |
 | `fail_open` | No | `true` | When `true`, decision call failures, deadlines, and invalid choices route to `default_target`. When `false`, they stop the request. |
 | `recent_turn_window` | No | `10` | Trailing turns sent as `task` after the opening task. |
+| `fallback_scope` | No | `any` | As in custom mode. |
 
 ### `stage_router`
 

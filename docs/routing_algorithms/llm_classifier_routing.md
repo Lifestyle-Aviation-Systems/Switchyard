@@ -258,6 +258,22 @@ targets must also appear in `models.any`; one that does not is rejected when the
 configuration loads. `models.judge` supplies the judge call's own candidates in
 order and is not a completion destination.
 
+### Keep failover inside the chosen group
+
+Set `fallback_scope = "group"` when a group must not fail over to models outside
+it. For example, a group that serves sensitive data on a self-hosted model:
+
+```toml
+[routes.smart]
+fallback_scope = "group"
+```
+
+With `group`, a failed call tries only the rest of the chosen group. When the
+group has no more models, the request returns the error. The same rule applies
+when the route uses `default_target`. The default, `any`, keeps the behavior
+described above. Only custom and direct modes accept `fallback_scope`; other
+modes reject it when the configuration loads.
+
 The native Rust host attempts only the first `models.judge` candidate. After
 that target's configured retries, a failure follows the route's `fail_open`
 policy; the host does not try the next judge. A custom host can implement ordered
