@@ -11,6 +11,10 @@
 //! back to a [`switchyard_protocol::Response`] — supporting both buffered and
 //! streamed responses.
 //!
+//! [`SystemOneClient`] serves typed decision requests. Register decision targets
+//! with [`ClientRouter::new_with_decision_clients`] or
+//! [`ClientRouter::single_with_decision_clients`] to serve them alongside LLM calls.
+//!
 //! [`run()`] pairs the client with a libsy algorithm: it drives
 //! [`switchyard_libsy::Algorithm::run_stream`], serves routing-time calls, and makes the terminal
 //! answer call from the routing outcome when needed. A host that just wants the answer does not
@@ -20,19 +24,29 @@ pub mod backend;
 pub mod client;
 mod content_capture;
 pub mod error;
+#[cfg(feature = "media")]
+mod media;
+mod media_config;
 pub mod metrics;
 mod observability;
-mod observation;
-pub mod raw;
+pub mod observed_translation;
+mod openai_decisions;
+mod payload_capture;
+mod responses_reasoning;
 pub mod run;
+mod system_one;
 
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use error::{LlmClientError, Result};
-pub use observation::{LlmCallObservation, RunObservation, RunObserver};
-pub use raw::RawResponse;
+pub use media_config::{MediaConfig, VideoMode};
+pub use openai_decisions::OpenAiDecisionClient;
+pub use payload_capture::with_payload_capture;
+pub use responses_reasoning::ResponsesReasoningPolicy;
 pub use run::{ClientRouter, decide, run};
+pub use switchyard_observability::{ModelCallObservation, RunObservation, RunObserver};
 pub use switchyard_translation::RawEventStream;
+pub use system_one::SystemOneClient;
 
 /// Registers process-wide compatibility gauges with the global meter provider.
 pub fn initialize_metrics() {

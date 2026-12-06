@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::core::algorithm::Driver;
+use crate::core::algorithm::{AnswerSummary, Driver};
+use crate::core::state::State;
 use crate::{LibsyError, Result};
 use async_trait::async_trait;
-use switchyard_protocol::{ModelId, Request, Response};
+use switchyard_protocol::{Category, ModelId, Request, Response};
 
 /// One classifier's recommendation of a routing `target`, with a `[0.0, 1.0]` confidence.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,13 @@ pub struct Score {
     pub confidence: f64,
     /// The target (model / tier) being recommended.
     pub target: ModelId,
+    /// The category `target` was drawn from, when the classifier picked one. The rest of
+    /// that category is what the turn falls through on failure. A decision made without
+    /// a category leaves this `None`.
+    pub category: Option<Category>,
+    /// A hold, recovery override, or assignment requires this target. Processors
+    /// cannot revise a locked pick. The host may still fall back if the call fails.
+    pub target_locked: bool,
 }
 
 /// A classifier's verdict for a request: a set of target [`Score`]s, flagged by how
@@ -70,11 +78,10 @@ fn argmax(scores: &[Score]) -> Result<Option<Score>> {
 
 /// Scores targets from the current request and the composition's state.
 #[async_trait]
-pub trait Classifier<S = ()>: Send + Sync {
+pub trait Classifier: Send + Sync {
     /// Score the classifier's targets given the current state and request.
     ///
-    /// When present, `driver` lets a classifier offload model calls. It is `None`
-    /// when the classifier is evaluated outside an algorithm run.
+    /// `driver` lets a classifier inspect runtime models and offload model calls.
     ///
     /// `request` is borrowed mutably so a classifier may rewrite it in place — inject a
     /// system prompt, drop tools, compact history. The edit is not scoped to this call:
@@ -83,15 +90,24 @@ pub trait Classifier<S = ()>: Send + Sync {
     /// only read it.
     async fn score(
         &self,
-        state: &mut S,
+        state: &mut State,
         request: &mut Request,
-        driver: Option<&Driver>,
+        driver: &Driver,
     ) -> Result<(Classification, Option<Response>)>;
+
+    /// Whether a stateful composition should request served-answer reports.
+    fn tracks_answers(&self) -> bool {
+        false
+    }
+
+    /// Folds the answer the host served for this session into the composition's state.
+    fn observe_answer(&self, _state: &mut State, _answer: AnswerSummary) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::testing::empty_driver;
     use switchyard_protocol::text_request;
 
     /// Terse `Score` builder for the assertions below.
@@ -99,6 +115,8 @@ mod tests {
         Score {
             target: ModelId::from(target),
             confidence,
+            category: None,
+            target_locked: false,
         }
     }
 
@@ -175,19 +193,23 @@ mod tests {
     struct RecordingClassifier;
 
     #[async_trait]
-    impl Classifier<bool> for RecordingClassifier {
+    impl Classifier for RecordingClassifier {
         async fn score(
             &self,
-            state: &mut bool,
+            state: &mut State,
             request: &mut Request,
-            _driver: Option<&Driver>,
+            _driver: &Driver,
         ) -> Result<(Classification, Option<Response>)> {
-            *state = true;
+            state
+                .extra
+                .insert("ran".to_string(), crate::core::state::StateValue::Count(1));
             let target = request.model_id().unwrap_or(ModelId::from("auto"));
             Ok((
                 Classification::Scores(vec![Score {
                     target,
                     confidence: 1.0,
+                    category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -196,21 +218,23 @@ mod tests {
 
     #[tokio::test]
     async fn classifier_reads_request_and_mutates_state() -> Result<()> {
-        let mut state = false;
+        let mut state = State::default();
         let mut request = Request {
             llm_request: text_request(Some("strong".to_string()), "hi"),
             raw_request: None,
             metadata: None,
         };
-        // A `None` driver is valid: the classifier scored without offloading a model call.
         let (classification, _) = RecordingClassifier
-            .score(&mut state, &mut request, None)
+            .score(&mut state, &mut request, &empty_driver())
             .await?;
         assert_eq!(
             classification.argmax(false)?.map(|s| s.target),
             Some(ModelId::from("strong"))
         );
-        assert!(state);
+        assert_eq!(
+            state.extra.get("ran"),
+            Some(&crate::core::state::StateValue::Count(1))
+        );
         Ok(())
     }
 
@@ -221,15 +245,17 @@ mod tests {
     impl Classifier for RewritingClassifier {
         async fn score(
             &self,
-            _state: &mut (),
+            _state: &mut State,
             request: &mut Request,
-            _driver: Option<&Driver>,
+            _driver: &Driver,
         ) -> Result<(Classification, Option<Response>)> {
             request.llm_request.model = Some("rewritten".to_string());
             Ok((
                 Classification::Scores(vec![Score {
                     target: ModelId::from("rewritten"),
                     confidence: 1.0,
+                    category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -238,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn classifier_rewrites_the_request_in_place() -> Result<()> {
-        let mut state = ();
+        let mut state = State::default();
         let mut request = Request {
             llm_request: text_request(Some("auto".to_string()), "hi"),
             raw_request: None,
@@ -246,7 +272,7 @@ mod tests {
         };
 
         RewritingClassifier
-            .score(&mut state, &mut request, None)
+            .score(&mut state, &mut request, &empty_driver())
             .await?;
 
         // The rewrite outlives the call: later classifiers in the cascade score this value,

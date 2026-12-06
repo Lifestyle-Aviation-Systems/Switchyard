@@ -1,369 +1,295 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Adding text to a request on its way to the model it was routed to.
-//!
-//! Two shapes, both target-agnostic — any algorithm routing between named
-//! targets can use them, and neither writes anything back into the caller's
-//! conversation:
-//!
-//! * [`append_note`] — a one-off note in the conversation itself, for telling
-//!   the model something about *this* turn.
-//! * [`SystemPromptProcessor`] — standing instructions per target, applied on
-//!   every turn that target serves.
-//!
-//! Which text, and when, is the caller's policy; this module only knows how to
-//! place it so the provider accepts it and the prompt cache survives.
-//!
-//! **Anything added here must call [`drop_exact_replay`].** Both shapes above
-//! mutate the normalized request, and a codec asked to encode for the format the
-//! request arrived in replays the body captured at decode instead of reading that
-//! request — so an addition that leaves exact replay in place never reaches the
-//! model. This is not enforced: a future processor that mutates the request and
-//! forgets the call reintroduces SWITCH-1224, silently and without a failing
-//! test.
+//! Router guidance edits requests and keeps preserved provider bodies in sync.
 
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, json};
+use switchyard_protocol::{
+    ANTHROPIC_REQUEST_KEY, ContentBlock, InstructionBlock, LlmRequest, Message, Role, WireFormat,
+};
 
-use async_trait::async_trait;
-use switchyard_protocol::{ContentBlock, InstructionBlock, Message, ModelId, Request, Role};
-
-use crate::Result;
-use crate::core::processor::{Event, Processor};
-
-/// Appends `note` to the request as conversation text.
-///
-/// It joins the trailing user message when there is one, rather than opening a
-/// turn of its own: Anthropic rejects two consecutive user messages, and a
-/// `tool_result` must stay first within its message. A text block after it
-/// satisfies both and keeps the addition a cache-safe suffix. Any other trailing
-/// role — an empty conversation, or one ending on an assistant turn — takes a
-/// fresh user message.
-pub fn append_note(request: &mut Request, note: &str) {
-    match request.llm_request.messages.last_mut() {
-        Some(last) if last.role == Role::User => last.content.push(ContentBlock::Text {
-            text: note.to_string(),
-        }),
-        _ => request
-            .llm_request
-            .messages
-            .push(Message::text(Role::User, note)),
-    }
-    drop_exact_replay(request);
-}
-
-/// Gives up exact same-format replay for this turn.
-///
-/// A codec replays the preserved inbound body verbatim when the target format
-/// matches the source, which is what keeps a same-format hop lossless. That body
-/// predates anything added here, so leaving it in place would encode the request
-/// as it arrived and silently drop the addition. Dropping it sends the codec down
-/// its normal path, which encodes from the request itself.
-///
-/// Every stored body goes, not just the one for the inbound format: preservation
-/// also carries bodies embedded by earlier hops, and the addition is missing from
-/// all of them equally.
-///
-/// Call this from any new code that mutates the request. Nothing checks that you
-/// have.
-pub(crate) fn drop_exact_replay(request: &mut Request) {
-    request.llm_request.preservation.requests.clear();
-}
-
-/// System prompts keyed by routing target. A target left unset is routed
-/// untouched.
-#[derive(Clone, Debug, Default)]
-pub struct TargetPrompts {
-    by_target: BTreeMap<ModelId, String>,
-}
-
-impl TargetPrompts {
-    /// Hand `target` this prompt on every turn it serves.
-    pub fn with(mut self, target: impl Into<ModelId>, prompt: impl Into<String>) -> Self {
-        self.by_target.insert(target.into(), prompt.into());
-        self
-    }
-
-    /// The prompt configured for `target`, if any.
-    pub fn get(&self, target: &ModelId) -> Option<&str> {
-        self.by_target.get(target).map(String::as_str)
-    }
-
-    /// Whether any target has a prompt, so a caller can skip wiring the
-    /// processor when none does.
-    pub fn is_empty(&self) -> bool {
-        self.by_target.is_empty()
-    }
-}
-
-/// Prepends the routed target's system prompt to the outbound request.
-pub struct SystemPromptProcessor {
-    prompts: TargetPrompts,
-}
-
-impl SystemPromptProcessor {
-    /// Hand each target the prompt configured for it.
-    pub fn new(prompts: TargetPrompts) -> Self {
-        Self { prompts }
-    }
-}
-
-#[async_trait]
-impl<S: Send> Processor<S> for SystemPromptProcessor {
-    async fn process(&self, _state: &mut S, event: Event<'_>) -> Result<()> {
-        // The decision event carries both the routing outcome and the outbound request,
-        // so the target is read straight off it — whichever classifier picked it, and
-        // with nothing kept between turns.
-        let Event::Decision {
-            request,
-            selected_model_id,
-        } = event
-        else {
-            return Ok(());
+/// Prepends a system prompt and updates supported preserved provider bodies.
+/// It removes bodies it cannot edit so encoding rebuilds them from the updated request.
+/// Call it once per candidate on a request that has not already received a target prompt.
+pub fn prepend_system_prompt(request: &mut LlmRequest, prompt: &str) {
+    request.instructions.insert(
+        0,
+        InstructionBlock {
+            role: Role::System,
+            content: vec![ContentBlock::Text {
+                text: prompt.to_string(),
+            }],
+        },
+    );
+    request.preservation.requests.retain(|format, body| {
+        let Some(body) = body.as_object_mut() else {
+            return false;
         };
-        let Some(prompt) = self.prompts.get(selected_model_id) else {
-            return Ok(());
-        };
-        // Ahead of the client's own instructions, so this framing is what the
-        // model reads first.
-        request.llm_request.instructions.insert(
-            0,
-            InstructionBlock {
-                role: Role::System,
-                content: vec![ContentBlock::Text {
-                    text: prompt.to_string(),
-                }],
-            },
-        );
-        drop_exact_replay(request);
-        Ok(())
+        let format = format.as_str();
+        if format == WireFormat::OpenAiChat.as_str() {
+            prepend_openai_chat_system(body, prompt)
+        } else if format == WireFormat::OpenAiResponses.as_str() {
+            prepend_text_field(body, "instructions", prompt)
+        } else if format == WireFormat::AnthropicMessages.as_str() {
+            body.remove(ANTHROPIC_REQUEST_KEY);
+            prepend_anthropic_system(body, prompt)
+        } else {
+            false
+        }
+    });
+}
+
+fn prepend_openai_chat_system(body: &mut Map<String, Value>, prompt: &str) -> bool {
+    let message = json!({"role": "system", "content": prompt});
+    match body.get_mut("messages") {
+        None | Some(Value::Null) => {
+            body.insert("messages".to_string(), Value::Array(vec![message]));
+        }
+        Some(Value::Array(messages)) => messages.insert(0, message),
+        Some(_) => return false,
     }
+    true
+}
+
+// Preserved Responses instructions and Anthropic system prompts can be strings, missing, or null.
+fn prepend_text_field(body: &mut Map<String, Value>, key: &str, prompt: &str) -> bool {
+    match body.get_mut(key) {
+        None | Some(Value::Null) => {
+            body.insert(key.to_string(), Value::String(prompt.to_string()));
+        }
+        Some(Value::String(text)) if text.is_empty() => {
+            *text = prompt.to_string();
+        }
+        Some(Value::String(text)) => text.insert_str(0, &format!("{prompt}\n\n")),
+        Some(_) => return false,
+    }
+    true
+}
+
+fn prepend_anthropic_system(body: &mut Map<String, Value>, prompt: &str) -> bool {
+    if let Some(Value::Array(blocks)) = body.get_mut("system") {
+        blocks.insert(0, json!({"type":"text","text":prompt}));
+        true
+    } else {
+        prepend_text_field(body, "system", prompt)
+    }
+}
+
+/// Appends temporary guidance and updates preserved provider bodies.
+/// It removes bodies it cannot edit so encoding rebuilds them from the updated request.
+pub(crate) fn append_note(request: &mut LlmRequest, note: &str) {
+    // A separate message preserves the caller's final message boundary for OpenAI caching.
+    request.messages.push(Message::text(Role::User, note));
+    request.temporary_note_count += 1;
+    request.preservation.requests.retain(|format, body| {
+        let Some(body) = body.as_object_mut() else {
+            return false;
+        };
+        let format = format.as_str();
+        let (key, content_type) = if format == WireFormat::OpenAiChat.as_str()
+            || format == WireFormat::AnthropicMessages.as_str()
+        {
+            ("messages", "text")
+        } else if format == WireFormat::OpenAiResponses.as_str() {
+            ("input", "input_text")
+        } else {
+            return false;
+        };
+        // Responses also accepts a string as a single user input.
+        if key == "input"
+            && let Some(Value::String(text)) = body.get_mut(key)
+        {
+            let original = std::mem::take(text);
+            body.insert(key.into(), json!([{"role":"user", "content":original}]));
+        }
+        if key == "input" && body.get(key).is_none_or(Value::is_null) {
+            body.insert(key.into(), Value::Array(Vec::new()));
+        }
+        let Some(messages) = body.get_mut(key).and_then(Value::as_array_mut) else {
+            return false;
+        };
+        if format == WireFormat::AnthropicMessages.as_str()
+            && let Some(last) = messages.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some("user")
+        {
+            // Anthropic guidance follows existing content, including any tool result.
+            match last.get_mut("content") {
+                Some(Value::String(text)) => {
+                    let original = std::mem::take(text);
+                    last["content"] = json!([
+                        {"type":"text", "text":original},
+                        {"type":"text", "text":note}
+                    ]);
+                }
+                Some(Value::Array(blocks)) => blocks.push(json!({"type":"text", "text":note})),
+                _ => return false,
+            }
+        } else {
+            messages.push(json!({"role":"user", "content":[{"type":content_type,"text":note}]}));
+        }
+        true
+    });
+}
+
+/// Clears preserved bodies and the note count after other conversation edits.
+/// Subsequent encoding uses the edited request instead of replaying stale provider bodies.
+pub(crate) fn drop_exact_replay(request: &mut LlmRequest) {
+    request.preservation.requests.clear();
+    request.temporary_note_count = 0;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use switchyard_protocol::{LlmRequest, ModelId, ToolResult, text_request};
+    use serde_json::json;
+    use switchyard_protocol::WireFormat;
+    use switchyard_translation::{TranslationEngine, TranslationPolicy};
 
-    const NOTE: &str = "recovering from an error";
-    const STRONG_PROMPT: &str = "diagnose before you edit";
-    const WEAK_PROMPT: &str = "follow the settled plan";
-
-    /// Every test request carries the exact inbound body a codec keeps for
-    /// same-format replay, so each assertion below also says what happens to it.
-    fn request_with(messages: Vec<Message>) -> Request {
-        Request {
-            llm_request: LlmRequest {
-                messages,
-                preservation: preserved_body(),
-                ..LlmRequest::default()
-            },
-            raw_request: None,
-            metadata: None,
+    // Native bodies retain provider fields and tool argument text that decoding may not preserve.
+    #[test]
+    fn edits_preserve_native_prefixes_and_provider_fields() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let engine = TranslationEngine::default();
+        let policy = TranslationPolicy::default();
+        let fixtures = [
+            (
+                WireFormat::OpenAiChat,
+                json!({
+                    "model":"auto", "messages":[
+                        {"role":"developer","content":[{"type":"text","text":"Keep this instruction.","vendor":"keep"}]},
+                        {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"run","arguments":"{ \"cmd\": \"test\" }"}}]},
+                        {"role":"tool","tool_call_id":"call_1","content":"exit 1","vendor":"keep"}
+                    ], "metadata":{"caller":"keep"}, "temperature":0.2
+                }),
+            ),
+            (
+                WireFormat::OpenAiResponses,
+                json!({
+                    "model":"auto", "instructions":"Keep this instruction.", "input":[
+                        {"type":"message","role":"developer","content":[{"type":"input_text","text":"Keep this too."}]},
+                        {"type":"function_call","call_id":"call_1","name":"run","arguments":"{ \"cmd\": \"test\" }"},
+                        {"type":"function_call_output","call_id":"call_1","output":"exit 1"}
+                    ], "metadata":{"caller":"keep"}, "store":false
+                }),
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                json!({
+                    "model":"auto", "max_tokens":32,
+                    "system":[{"type":"text","text":"Keep this instruction.","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+                    "messages":[
+                        {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"run","input":{"cmd":"test"}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"exit 1","is_error":true,"cache_control":{"type":"ephemeral"}}]}
+                    ], "metadata":{"user_id":"keep"}
+                }),
+            ),
+        ];
+        for (format, original) in fixtures {
+            let mut request = engine.decode_request(format, &original, &policy)?.request;
+            append_note(&mut request, "Reassess the failure.");
+            let encoded = engine.encode_request(format, &request, &policy)?.body;
+            let mut expected = original.clone();
+            match format {
+                WireFormat::OpenAiChat => expected["messages"].as_array_mut().ok_or("messages")?.push(json!({"role":"user","content":[{"type":"text","text":"Reassess the failure."}]})),
+                WireFormat::OpenAiResponses => expected["input"].as_array_mut().ok_or("input")?.push(json!({"role":"user","content":[{"type":"input_text","text":"Reassess the failure."}]})),
+                WireFormat::AnthropicMessages => expected["messages"][1]["content"].as_array_mut().ok_or("content")?.push(json!({"type":"text","text":"Reassess the failure."})),
+            }
+            assert_eq!(encoded, expected, "{format}: only the note may change");
+            prepend_system_prompt(&mut request, "Use the capable tier.");
+            let edited = engine.encode_request(format, &request, &policy)?.body;
+            // The system prompt edit must retain the earlier note and all conversation and tool items.
+            let key = if format == WireFormat::OpenAiResponses {
+                "input"
+            } else {
+                "messages"
+            };
+            if format == WireFormat::OpenAiChat {
+                assert_eq!(
+                    edited[key].as_array().ok_or("messages")?[1..],
+                    encoded[key].as_array().ok_or("messages")?[..]
+                );
+            } else {
+                assert_eq!(edited[key], encoded[key]);
+            }
+            assert_eq!(edited["metadata"], original["metadata"]);
         }
-    }
-
-    fn preserved_body() -> switchyard_protocol::PreservationMetadata {
-        let mut preservation = switchyard_protocol::PreservationMetadata::default();
-        preservation.requests.insert(
-            "openai_chat".into(),
-            serde_json::json!({"model": "weak", "messages": [{"role": "user", "content": "hi"}]}),
-        );
-        preservation
-    }
-
-    fn replays_exactly(request: &Request) -> bool {
-        !request.llm_request.preservation.requests.is_empty()
+        Ok(())
     }
 
     #[test]
-    fn a_note_joins_a_trailing_user_turn_after_its_tool_result() {
-        // The shape a coding-agent turn actually arrives in: the tool result
-        // leads the trailing user message, so the note has to follow it.
-        let tool_result = ContentBlock::ToolResult(ToolResult {
-            tool_call_id: "call_1".to_string(),
-            content: vec![ContentBlock::Text {
-                text: "exit 1".to_string(),
-            }],
-            is_error: Some(true),
-        });
-        let mut request = request_with(vec![Message {
-            role: Role::User,
-            content: vec![tool_result.clone()],
-        }]);
-
-        append_note(&mut request, NOTE);
-
-        let messages = &request.llm_request.messages;
-        assert_eq!(messages.len(), 1, "no second consecutive user turn");
-        assert_eq!(
-            messages[0].content,
-            vec![
-                tool_result,
-                ContentBlock::Text {
-                    text: NOTE.to_string()
-                }
-            ]
-        );
+    fn string_inputs_and_assistant_endings_keep_the_original_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = TranslationEngine::default();
+        let policy = TranslationPolicy::default();
+        for (format, body, key) in [
+            (
+                WireFormat::OpenAiChat,
+                json!({"model":"m","messages":[{"role":"assistant","content":"done"}]}),
+                "messages",
+            ),
+            (
+                WireFormat::AnthropicMessages,
+                json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"question"},{"role":"assistant","content":"done"}]}),
+                "messages",
+            ),
+            (
+                WireFormat::OpenAiResponses,
+                json!({"model":"m","input":"question"}),
+                "input",
+            ),
+        ] {
+            let mut request = engine.decode_request(format, &body, &policy)?.request;
+            append_note(&mut request, "note one");
+            append_note(&mut request, "note two");
+            let encoded = engine.encode_request(format, &request, &policy)?.body;
+            let items = encoded[key].as_array().ok_or("items")?;
+            if body[key].is_array() {
+                let original = body[key].as_array().ok_or("original")?;
+                assert_eq!(&items[..original.len()], original);
+            } else {
+                assert_eq!(items[0], json!({"role":"user","content":"question"}));
+            }
+        }
+        Ok(())
     }
-
+    // Unsupported preserved bodies must not cause encoding to omit the note.
     #[test]
-    fn a_note_opens_a_user_turn_after_an_assistant_turn() {
-        let mut request = request_with(vec![Message::text(Role::Assistant, "done")]);
-
-        append_note(&mut request, NOTE);
-
-        let messages = &request.llm_request.messages;
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[1].role, Role::User);
-        assert_eq!(messages[1].text_content(""), Some(NOTE.to_string()));
-    }
-
-    #[test]
-    fn a_note_leaves_the_rest_of_the_conversation_untouched() {
-        let mut request = Request {
-            llm_request: LlmRequest {
-                preservation: preserved_body(),
-                ..text_request(Some("auto".to_string()), "fix the build")
-            },
-            raw_request: None,
-            metadata: None,
-        };
-
-        append_note(&mut request, NOTE);
-
-        let trail: Vec<String> = request
-            .llm_request
-            .messages
-            .iter()
-            .filter_map(|message| message.text_content("|"))
-            .collect();
-        assert_eq!(trail, vec![format!("fix the build|{NOTE}")]);
-        assert!(
-            !replays_exactly(&request),
-            "a same-format hop would replay the body captured before the note"
-        );
-    }
-
-    /// The instruction text the request carries.
-    fn instructions(request: &Request) -> Vec<String> {
+    fn invalid_preservation_falls_back_without_losing_the_note()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = TranslationEngine::default();
+        let policy = TranslationPolicy::default();
+        let source = json!({"model":"m","messages":[{"role":"user","content":"original task"}]});
+        let mut request = engine
+            .decode_request(WireFormat::OpenAiChat, &source, &policy)?
+            .request;
         request
-            .llm_request
-            .instructions
-            .iter()
-            .filter_map(|block| {
-                block.content.iter().find_map(|content| match content {
-                    ContentBlock::Text { text } => Some(text.clone()),
-                    _ => None,
-                })
-            })
-            .collect()
-    }
-
-    /// Runs one outbound request routed to `target` through `processor`.
-    async fn run(processor: &SystemPromptProcessor, target: &'static str) -> Result<Request> {
-        let mut request = Request {
-            llm_request: LlmRequest {
-                preservation: preserved_body(),
-                ..LlmRequest::default()
-            },
-            ..Request::default()
-        };
-        let selected_model_id = ModelId::from(target);
-        processor
-            .process(
-                &mut (),
-                Event::Decision {
-                    request: &mut request,
-                    selected_model_id: &selected_model_id,
-                },
-            )
-            .await?;
-        Ok(request)
-    }
-
-    fn prompts() -> TargetPrompts {
-        TargetPrompts::default()
-            .with("strong", STRONG_PROMPT)
-            .with("weak", WEAK_PROMPT)
-    }
-
-    #[tokio::test]
-    async fn each_target_gets_its_own_prompt() -> Result<()> {
-        let processor = SystemPromptProcessor::new(prompts());
-        for (target, expected) in [("strong", STRONG_PROMPT), ("weak", WEAK_PROMPT)] {
-            let request = run(&processor, target).await?;
-            assert_eq!(instructions(&request), vec![expected]);
-            assert!(
-                !replays_exactly(&request),
-                "{target}: a same-format hop would replay the body captured before the prompt"
+            .preservation
+            .requests
+            .insert("custom".into(), json!({"messages":"unsupported"}));
+        request.preservation.requests.insert(
+            WireFormat::OpenAiChat.into(),
+            json!({"model":"m","messages":"unsupported"}),
+        );
+        append_note(&mut request, "reassess the failure");
+        assert!(request.preservation.requests.is_empty());
+        for target in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ] {
+            let body = engine.encode_request(target, &request, &policy)?.body;
+            let decoded = engine.decode_request(target, &body, &policy)?.request;
+            let text: Vec<_> = decoded
+                .messages
+                .iter()
+                .filter_map(|message| message.text_content(""))
+                .collect();
+            assert_eq!(
+                text,
+                vec!["original task", "reassess the failure"],
+                "{target}"
             );
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_unconfigured_target_is_left_untouched() -> Result<()> {
-        // One target's prompt must not leak onto another, whatever ran before.
-        let processor =
-            SystemPromptProcessor::new(TargetPrompts::default().with("strong", STRONG_PROMPT));
-        assert_eq!(
-            instructions(&run(&processor, "strong").await?),
-            vec![STRONG_PROMPT]
-        );
-        let untouched = run(&processor, "weak").await?;
-        assert!(instructions(&untouched).is_empty());
-        assert!(
-            replays_exactly(&untouched),
-            "an untouched request must keep its lossless same-format replay"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_prompt_leads_the_client_instructions() -> Result<()> {
-        let processor = SystemPromptProcessor::new(prompts());
-        let mut request = Request::default();
-        request.llm_request.instructions.push(InstructionBlock {
-            role: Role::System,
-            content: vec![ContentBlock::Text {
-                text: "you are a coding agent".to_string(),
-            }],
-        });
-        let selected_model_id = ModelId::from("strong");
-
-        processor
-            .process(
-                &mut (),
-                Event::Decision {
-                    request: &mut request,
-                    selected_model_id: &selected_model_id,
-                },
-            )
-            .await?;
-
-        assert_eq!(
-            instructions(&request),
-            vec![STRONG_PROMPT, "you are a coding agent"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_inbound_request_is_left_alone() -> Result<()> {
-        // The inbound hook runs before the cascade has picked anything.
-        let processor = SystemPromptProcessor::new(prompts());
-        let mut request = Request::default();
-        processor
-            .process(
-                &mut (),
-                Event::Request {
-                    request: &mut request,
-                    driver: None,
-                },
-            )
-            .await?;
-        assert!(instructions(&request).is_empty());
         Ok(())
     }
 }

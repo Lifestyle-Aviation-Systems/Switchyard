@@ -5,16 +5,17 @@
 //! through a processor chain and a classifier cascade.
 //!
 //! Each turn: request-side [`Processor`]s fold facts into the composition's state; the
-//! [`Classifier`] cascade is consulted in order and the first to score decides the target
-//! (its `argmax`); the selected model is replayed to the processors so
-//! stateful ones (latch, affinity) can bind it.
+//! first [`Classifier`] to score picks a target (its `argmax`). Processors can revise an
+//! unserved, unlocked pick. All processors receive the same final [`Event::Decision`]
+//! so they can bind state such as affinity.
 //!
-//! The default `FallThrough<()>` carries no composition state. Stateful compositions share one
-//! private state value across turns with the same session ID. Requests without a session ID use
-//! unretained per-run state.
+//! The default `FallThrough` carries no session registry. Stateful compositions share one
+//! private [`State`] across turns with the same session ID. Requests without a session ID run
+//! against the caller state on the [`Driver`].
 //!
-//! The selected target is offered first, followed by every other configured target. The consumer
-//! may fall through that ordered candidate list when a model call fails.
+//! The selected target is offered first, then the rest of the category it was drawn from, then
+//! every other runtime target. The consumer may fall through that ordered candidate list when a
+//! model call fails.
 
 use std::{
     collections::HashMap,
@@ -26,18 +27,20 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::core::algorithm::{self, Algorithm, Driver};
-use crate::core::classifier::{Classification, Classifier, Score};
+use crate::algorithms::util::prompts::{append_note, prepend_system_prompt};
+use crate::core::algorithm::{self, Algorithm, AnswerSummary, Driver};
+use crate::core::classifier::{Classifier, Score};
 use crate::core::processor::{Event, Processor};
+use crate::core::state::State;
 use crate::{LibsyError, Result, RoutingOutcome};
-use switchyard_protocol::{ModelId, Request, Response};
+use switchyard_protocol::{Category, ModelId, Request, Response};
 
-struct SessionState<S> {
-    state: Arc<AsyncMutex<S>>,
+struct SessionState {
+    state: Arc<AsyncMutex<State>>,
     last_accessed: Instant,
 }
 
-type SessionStates<S> = Mutex<HashMap<String, SessionState<S>>>;
+type SessionStates = Mutex<HashMap<String, SessionState>>;
 
 /// Delete sessions that have been inactive this long. Catches sessions that did not terminate
 /// cleanly.
@@ -48,81 +51,33 @@ const SESSION_STATE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Run the expired session cleanup code this often.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Terminal classifier for a cascade whose classifiers may all abstain.
-///
-/// A classifier abstains when it cannot decide, which lets the next one try. The
-/// last has no next, so a cascade that could abstain all the way through needs a
-/// decider that never does. Which target that is belongs to whoever assembles the
-/// cascade, not to the classifiers in it.
-pub struct DefaultTarget {
-    target: ModelId,
-}
-
-impl DefaultTarget {
-    /// Close a cascade with `target`.
-    pub fn new(target: impl Into<ModelId>) -> Self {
-        Self {
-            target: target.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl<S: Send> Classifier<S> for DefaultTarget {
-    async fn score(
-        &self,
-        _state: &mut S,
-        _request: &mut Request,
-        _driver: Option<&Driver>,
-    ) -> Result<(Classification, Option<Response>)> {
-        // Zero confidence: this is a fallback, not a judgement.
-        Ok((
-            Classification::Scores(vec![Score {
-                target: self.target.clone(),
-                confidence: 0.0,
-            }]),
-            None,
-        ))
-    }
-}
-
-/// Processor chain → classifier cascade → routed model call. See the module docs.
-///
-/// The generic state type is shared by every processor and classifier in the composition.
-pub struct FallThrough<S = ()> {
+/// Routes each request through its processors and classifiers. See the module docs.
+pub struct FallThrough {
     name: String,
-    processors: Vec<Arc<dyn Processor<S>>>,
-    classifiers: Vec<Arc<dyn Classifier<S>>>,
-    targets: Vec<ModelId>,
-    session_states: Option<Arc<SessionStates<S>>>,
+    processors: Vec<Arc<dyn Processor>>,
+    classifiers: Vec<Arc<dyn Classifier>>,
+    session_states: Option<Arc<SessionStates>>,
     cleanup_started: Once,
 }
 
-impl FallThrough<()> {
+impl FallThrough {
     /// Creates an empty stateless router.
-    pub fn new(targets: Vec<ModelId>) -> Self {
+    pub fn new() -> Self {
         Self {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            targets,
             session_states: None,
             cleanup_started: Once::new(),
         }
     }
-}
 
-impl<S> FallThrough<S>
-where
-    S: Default + Send + 'static,
-{
-    /// Creates a router that retains one private `S` per session.
-    pub fn new_with_state(targets: Vec<ModelId>) -> Self {
+    /// Creates a router that retains one private [`State`] per session.
+    pub fn new_with_state() -> Self {
         Self {
             name: "fall_through".to_string(),
             processors: Vec::new(),
             classifiers: Vec::new(),
-            targets,
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
             cleanup_started: Once::new(),
         }
@@ -134,21 +89,24 @@ where
         self
     }
 
-    /// Appends a processor to the head-of-request chain.
-    pub fn with_processor(mut self, processor: Arc<dyn Processor<S>>) -> Self {
+    /// Appends a processor. Each hook runs in registration order.
+    pub fn with_processor(mut self, processor: Arc<dyn Processor>) -> Self {
         self.processors.push(processor);
         self
     }
 
     /// Appends a classifier to the cascade.
-    pub fn with_classifier(mut self, classifier: Arc<dyn Classifier<S>>) -> Self {
+    pub fn with_classifier(mut self, classifier: Arc<dyn Classifier>) -> Self {
         self.classifiers.push(classifier);
         self
     }
+
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        self.start_cleanup_task();
         let session = session_id(&request);
+        if session.is_some() {
+            self.start_cleanup_task();
+        }
         let session_final = request
             .metadata
             .as_ref()
@@ -177,27 +135,58 @@ where
         // it, later components see the rewrite, and the final value reaches the model.
         let mut request = request;
         let session_state = self.session_state(&request);
-        let (target, served) = match session_state {
+        let (score, served, prompts) = match session_state {
             Some(state) => {
                 let mut state = state.lock().await;
-                self.route(&mut state, &driver, &mut request).await?
+                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
+                (score, served, std::mem::take(&mut state.target_prompts))
             }
             None => {
-                let mut state = S::default();
-                self.route(&mut state, &driver, &mut request).await?
+                let mut state = driver.take_state();
+                let (score, served) = self.route(&mut state, &driver, &mut request).await?;
+                let prompts = std::mem::take(&mut state.target_prompts);
+                driver.set_state(state);
+                (score, served, prompts)
             }
         };
+
+        tracing::info!(algorithm=self.name, target=%score.target, confidence=score.confidence, "Model selected");
 
         // A classifier that already called a model — because deciding required one, and that
         // call also answers the turn — hands its response back here, so the turn is not paid
         // for twice.
         // Nothing reads it on the way out: streamed or buffered, it reaches the caller
         // untouched.
+        let target = score.target;
         match served {
             Some(response) => Ok(RoutingOutcome::answered(target, request, response)),
             None => {
-                let fallback_models = self.fallbacks(&target);
-                Ok(RoutingOutcome::route_to(target, fallback_models, request))
+                // The rest of the category the decision came from leads: those are the
+                // alternatives to the model the classifier picked, in the order it ranked
+                // them. Every other runtime target follows as a last resort, so a route
+                // whose category holds one model still fails over to the other tier.
+                let chosen = driver.models_for(score.category.as_ref().unwrap_or(&Category::Any));
+                let mut fallback_models: Vec<ModelId> = Vec::new();
+                for candidate in chosen.iter().chain(driver.models_for(&Category::Any)) {
+                    if *candidate != target && !fallback_models.contains(candidate) {
+                        fallback_models.push(candidate.clone());
+                    }
+                }
+                let mut outcome = RoutingOutcome::route_to(target, fallback_models, request);
+                if !prompts.is_empty() {
+                    for target in outcome.selected_model_ids.iter().skip(1) {
+                        let mut request = outcome.request.clone();
+                        request.llm_request.model = Some(target.to_string());
+                        if let Some(prompt) = prompts.get(target) {
+                            prepend_system_prompt(&mut request.llm_request, prompt);
+                        }
+                        outcome.candidate_requests.insert(target.clone(), request);
+                    }
+                    if let Some(prompt) = prompts.get(&outcome.selected_model_ids[0]) {
+                        prepend_system_prompt(&mut outcome.request.llm_request, prompt);
+                    }
+                }
+                Ok(outcome)
             }
         }
     }
@@ -209,42 +198,39 @@ where
         }
     }
 
-    /// Every configured target other than the selection, in fallback order.
-    fn fallbacks(&self, target: &ModelId) -> Vec<ModelId> {
-        self.targets
-            .iter()
-            .filter(|candidate| *candidate != target)
-            .cloned()
-            .collect()
+    /// Looks up live state for feedback without creating or renewing the session.
+    fn existing_session(&self, session_id: &str) -> Option<Arc<AsyncMutex<State>>> {
+        self.session_states
+            .as_ref()?
+            .lock()
+            .get(session_id)
+            .map(|entry| Arc::clone(&entry.state))
     }
 
     /// Returns this request's retained state without holding the registry lock.
-    fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<S>>> {
+    fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<State>>> {
         let states = self.session_states.as_ref()?;
         let session_id = session_id(request)?;
         let mut states = states.lock();
         let now = Instant::now();
         let session = states.entry(session_id).or_insert_with(|| SessionState {
-            state: Arc::new(AsyncMutex::new(S::default())),
+            state: Arc::new(AsyncMutex::new(State::default())),
             last_accessed: now,
         });
         session.last_accessed = now;
         Some(Arc::clone(&session.state))
     }
 
-    async fn route(
+    pub(crate) async fn route(
         &self,
-        state: &mut S,
+        state: &mut State,
         driver: &Driver,
         request: &mut Request,
-    ) -> Result<(ModelId, Option<Response>)> {
+    ) -> Result<(Score, Option<Response>)> {
         // 1. Processor chain accumulates request-side facts into the composition's state.
         //    The driver is offered here so a processor may consult a model first.
         for processor in &self.processors {
-            let event = Event::Request {
-                request,
-                driver: Some(driver),
-            };
+            let event = Event::Request { request, driver };
             processor.process(state, event).await?;
         }
 
@@ -252,7 +238,7 @@ where
         //    per-request driver is offered to each — driver-backed classifiers use it.
         let mut routed = None;
         for classifier in &self.classifiers {
-            let (scores, response) = classifier.score(state, request, Some(driver)).await?;
+            let (scores, response) = classifier.score(state, request, driver).await?;
             if let Some(score) = scores.argmax(false)? {
                 // Only the deciding classifier's response answers the turn; an abstaining
                 // classifier selected nothing for it to be the answer to.
@@ -260,35 +246,44 @@ where
                 break;
             }
         }
-        let Some((score, served)) = routed else {
+        let Some((mut score, served)) = routed else {
             return Err(LibsyError::AlgorithmError {
                 message: "every classifier abstained".to_string(),
             });
         };
 
-        // 3. Resolve the target and log the choice.
-        algorithm::ensure_model_is_target(&self.targets, &score.target)?;
-        let target = score.target.clone();
-        tracing::info!(algorithm=self.name, target=%score.target, confidence=score.confidence, "Model selected");
+        if served.is_none() && !score.target_locked {
+            for processor in &self.processors {
+                processor.revise_pick(state, request, driver, &mut score);
+            }
+        }
+        // Discard the classifier's handoff note if its target no longer answers this turn.
+        let note = state.pick_note.take();
+        if served.is_none()
+            && let Some((target, note)) = note
+            && target == score.target
+        {
+            append_note(&mut request.llm_request, &note);
+        }
 
-        // 4. Post-decision replay: every processor sees the selection so stateful ones
-        //    can bind it, and may rewrite the outbound request (e.g. add a target prompt).
+        algorithm::ensure_model_is_target(driver.models_for(&Category::Any), &score.target)?;
+
+        // Bind affinity, holds, and prompts only after the final target is known.
         for processor in &self.processors {
             let event = Event::Decision {
                 request,
-                selected_model_id: &target,
+                selected_model_id: &score.target,
+                category: score.category.clone(),
+                driver,
             };
             processor.process(state, event).await?;
         }
 
-        Ok((target, served))
+        Ok((score, served))
     }
 }
 
-async fn cleanup_inactive_sessions<S>(states: Weak<SessionStates<S>>)
-where
-    S: Send + 'static,
-{
+async fn cleanup_inactive_sessions(states: Weak<SessionStates>) {
     let start = tokio::time::Instant::now() + SESSION_CLEANUP_INTERVAL;
     let mut interval = tokio::time::interval_at(start, SESSION_CLEANUP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -301,7 +296,7 @@ where
     }
 }
 
-fn remove_inactive_sessions<S>(states: &SessionStates<S>, now: Instant, ttl: Duration) {
+fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration) {
     states.lock().retain(|_, session| {
         // The registry owns one strong reference. Any others belong to active requests,
         // which must keep sharing this state until their routing work finishes.
@@ -321,10 +316,7 @@ fn session_id(request: &Request) -> Option<String> {
 }
 
 #[async_trait]
-impl<S> Algorithm for FallThrough<S>
-where
-    S: Default + Send + 'static,
-{
+impl Algorithm for FallThrough {
     fn name(&self) -> &str {
         &self.name
     }
@@ -332,15 +324,56 @@ where
     async fn route(self: Arc<Self>, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         self.execute(driver, request).await
     }
+
+    fn tracks_answers(&self) -> bool {
+        self.session_states.is_some()
+            && self
+                .classifiers
+                .iter()
+                .any(|classifier| classifier.tracks_answers())
+    }
+
+    /// Collects calls only for stateful routes with a processor that uses the history.
+    fn tracks_calls(&self, _request: &Request) -> bool {
+        self.session_states.is_some()
+            && self
+                .processors
+                .iter()
+                .any(|processor| processor.tracks_calls())
+    }
+
+    /// Appends a completed call to its session's history. Late reports cannot
+    /// recreate an expired session.
+    async fn observe_call(&self, session_id: &str, call: switchyard_costs::session::SessionCall) {
+        let Some(state) = self.existing_session(session_id) else {
+            return;
+        };
+        let mut state = state.lock().await;
+        let session = state.session.get_or_insert_with(|| {
+            switchyard_costs::session::SessionState::new(session_id, Vec::new())
+        });
+        if let Err(error) = session.append_call(call) {
+            tracing::warn!(session_id, %error, "dropped a completed call");
+        }
+    }
+
+    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+        let Some(state) = self.existing_session(session_id) else {
+            return;
+        };
+        let mut state = state.lock().await;
+        for classifier in &self.classifiers {
+            classifier.observe_answer(&mut state, answer);
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Classification;
+    use crate::algorithms::llm_class::DefaultCategoryClassifier;
     use crate::algorithms::util::prompts;
-    use crate::core::classifier::Classification;
-    use crate::{SystemPromptProcessor, TargetPrompts};
-
-    use crate::core::testing::{Serve, echo, reply, test_drive};
+    use crate::core::testing::{Serve, category_models, echo, reply, test_drive_with_models};
     use switchyard_protocol::{LlmRequest, Message, Metadata, Role, completion_text, text_request};
 
     #[derive(Debug, thiserror::Error)]
@@ -365,93 +398,10 @@ mod tests {
         }
     }
 
-    const CAPABLE_PROMPT: &str = "diagnose before you edit";
-    const EFFICIENT_PROMPT: &str = "follow the settled plan";
     const NOTE: &str = "the previous model was stalling";
-
-    /// One model call as the prompt and note tests observe it.
-    #[derive(Clone, Debug, Default)]
-    struct RecordedCall {
-        target: String,
-        messages: Vec<String>,
-        instructions: Vec<String>,
-    }
-
-    /// Captures the prompt-bearing request that reached the selected target.
-    #[derive(Default)]
-    struct PromptRecorder(Mutex<Option<RecordedCall>>);
-
-    impl PromptRecorder {
-        fn serve(self: &Arc<Self>) -> impl Serve {
-            let recorder = Arc::clone(self);
-            move |target: ModelId, request: Request| {
-                let recorder = Arc::clone(&recorder);
-                async move {
-                    *recorder.0.lock() = Some(RecordedCall {
-                        target: target.to_string(),
-                        messages: request
-                            .llm_request
-                            .messages
-                            .iter()
-                            .filter_map(|message| message.text_content("|"))
-                            .collect(),
-                        instructions: request
-                            .llm_request
-                            .instructions
-                            .iter()
-                            .filter_map(|block| block.content.iter().find_map(text_of))
-                            .collect(),
-                    });
-                    Ok(reply(target))
-                }
-            }
-        }
-    }
-
-    fn text_of(block: &switchyard_protocol::ContentBlock) -> Option<String> {
-        match block {
-            switchyard_protocol::ContentBlock::Text { text } => Some(text.clone()),
-            _ => None,
-        }
-    }
 
     fn target_set(names: &[&str]) -> Vec<ModelId> {
         names.iter().map(|name| ModelId::from(*name)).collect()
-    }
-
-    fn target_prompts() -> TargetPrompts {
-        TargetPrompts::default()
-            .with("capable", CAPABLE_PROMPT)
-            .with("efficient", EFFICIENT_PROMPT)
-    }
-
-    /// Routes one turn on a prompt test cascade and returns the recorded model call.
-    async fn routed_prompt_call(
-        recorder: &Arc<PromptRecorder>,
-        router: FallThrough,
-    ) -> Result<RecordedCall> {
-        test_drive(
-            Arc::new(router),
-            Request {
-                llm_request: text_request(Some("auto".to_string()), "fix the build"),
-                raw_request: None,
-                metadata: None,
-            },
-            recorder.serve(),
-        )
-        .await?;
-        let call = recorder.0.lock().take();
-        match call {
-            Some(call) => Ok(call),
-            None => panic!("the model was never called"),
-        }
-    }
-
-    /// A prompt cascade that always routes to `target`.
-    fn prompt_router(target: &str, prompts: TargetPrompts) -> FallThrough {
-        FallThrough::new(target_set(&["capable", "efficient"]))
-            .with_processor(Arc::new(SystemPromptProcessor::new(prompts)))
-            .with_classifier(Arc::new(DefaultTarget::new(target)))
     }
 
     /// A classifier that emits fixed scores (empty = abstain).
@@ -461,9 +411,9 @@ mod tests {
     impl Classifier for FixedClassifier {
         async fn score(
             &self,
-            _state: &mut (),
+            _state: &mut State,
             _request: &mut Request,
-            _driver: Option<&Driver>,
+            _driver: &Driver,
         ) -> Result<(Classification, Option<Response>)> {
             Ok((
                 Classification::Scores(
@@ -472,6 +422,8 @@ mod tests {
                         .map(|s| Score {
                             confidence: s.confidence,
                             target: s.target.clone(),
+                            category: None,
+                            target_locked: false,
                         })
                         .collect(),
                 ),
@@ -484,6 +436,8 @@ mod tests {
         Score {
             confidence,
             target: ModelId::from(target),
+            category: None,
+            target_locked: false,
         }
     }
 
@@ -507,15 +461,18 @@ mod tests {
     }
 
     /// Drives a shared router with one request, returning the completion text and selection.
-    async fn run_request<S>(
-        router: &Arc<FallThrough<S>>,
+    async fn run_request(
+        router: &Arc<FallThrough>,
         request: Request,
         serve: impl Serve,
-    ) -> Result<(String, ModelId)>
-    where
-        S: Default + Send + 'static,
-    {
-        let (selected_model, response) = test_drive(router.clone(), request, serve).await?;
+    ) -> Result<(String, ModelId)> {
+        let (selected_model, response) = test_drive_with_models(
+            router.clone(),
+            request,
+            category_models(Category::Any, &["strong", "weak"]),
+            serve,
+        )
+        .await?;
         let text = response
             .llm_response
             .into_agg()
@@ -526,13 +483,7 @@ mod tests {
     }
 
     /// Drives a shared router through one turn in the default test session.
-    async fn run_turn<S>(
-        router: &Arc<FallThrough<S>>,
-        serve: impl Serve,
-    ) -> Result<(String, ModelId)>
-    where
-        S: Default + Send + 'static,
-    {
+    async fn run_turn(router: &Arc<FallThrough>, serve: impl Serve) -> Result<(String, ModelId)> {
         run_request(router, request(), serve).await
     }
 
@@ -541,65 +492,62 @@ mod tests {
         run_turn(&Arc::new(router), serve).await
     }
 
-    // --- tests -------------------------------------------------------------------------
-
     #[tokio::test]
-    async fn each_target_gets_its_own_prompt() -> Result<()> {
-        for (target, expected) in [("capable", CAPABLE_PROMPT), ("efficient", EFFICIENT_PROMPT)] {
-            let recorder = Arc::new(PromptRecorder::default());
-            let call =
-                routed_prompt_call(&recorder, prompt_router(target, target_prompts())).await?;
-            assert_eq!(call.target, target);
-            assert_eq!(call.instructions, vec![expected.to_string()]);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_target_with_no_prompt_is_left_untouched() -> Result<()> {
-        let recorder = Arc::new(PromptRecorder::default());
-        let only_capable = TargetPrompts::default().with("capable", CAPABLE_PROMPT);
-
-        let call = routed_prompt_call(&recorder, prompt_router("efficient", only_capable)).await?;
-
-        assert!(
-            call.instructions.is_empty(),
-            "one target's prompt must not leak onto another: {:?}",
-            call.instructions
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_prompt_follows_the_target_whichever_classifier_picked_it() -> Result<()> {
-        // The first classifier abstains, so the second decides; the prompt follows the
-        // target the cascade settled on rather than the classifier that named it.
-        struct Abstains;
-
+    async fn a_served_answer_reaches_only_its_existing_session() -> Result<()> {
+        struct AnswerAware;
         #[async_trait]
-        impl Classifier for Abstains {
+        impl Classifier for AnswerAware {
             async fn score(
                 &self,
-                _state: &mut (),
+                state: &mut State,
                 _request: &mut Request,
-                _driver: Option<&Driver>,
+                _driver: &Driver,
             ) -> Result<(Classification, Option<Response>)> {
-                Ok((Classification::Ambiguous(Vec::new()), None))
+                let target = if state.extra.get("answered") == Some(&crate::StateValue::Bool(true))
+                {
+                    "strong"
+                } else {
+                    "weak"
+                };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+            fn tracks_answers(&self) -> bool {
+                true
+            }
+
+            fn observe_answer(&self, state: &mut State, answer: AnswerSummary) {
+                state.extra.insert(
+                    "answered".into(),
+                    crate::StateValue::Bool(answer.final_reply),
+                );
             }
         }
-
-        let recorder = Arc::new(PromptRecorder::default());
-        let router = FallThrough::new(target_set(&["capable", "efficient"]))
-            .with_processor(Arc::new(SystemPromptProcessor::new(target_prompts())))
-            .with_classifier(Arc::new(Abstains))
-            .with_classifier(Arc::new(DefaultTarget::new("capable")));
-
-        let call = routed_prompt_call(&recorder, router).await?;
-
-        assert_eq!(call.target, "capable");
-        assert_eq!(call.instructions, vec![CAPABLE_PROMPT.to_string()]);
+        assert!(!FallThrough::new_with_state().tracks_answers());
+        assert!(
+            !FallThrough::new()
+                .with_classifier(Arc::new(AnswerAware))
+                .tracks_answers()
+        );
+        let router = Arc::new(FallThrough::new_with_state().with_classifier(Arc::new(AnswerAware)));
+        assert!(router.tracks_answers());
+        let (before, _) = run_turn(&router, echo()).await?;
+        router
+            .observe_answer("unknown", AnswerSummary { final_reply: true })
+            .await;
+        let (unknown, _) = run_turn(&router, echo()).await?;
+        router
+            .observe_answer("session-1", AnswerSummary { final_reply: true })
+            .await;
+        let (after, _) = run_turn(&router, echo()).await?;
+        assert_eq!(
+            (before.as_str(), unknown.as_str(), after.as_str()),
+            ("weak", "weak", "strong")
+        );
+        assert_eq!(router.session_states.as_ref().unwrap().lock().len(), 1);
         Ok(())
     }
+
+    // --- tests -------------------------------------------------------------------------
 
     #[tokio::test]
     async fn a_note_reaches_the_model_in_the_conversation() -> Result<()> {
@@ -609,35 +557,92 @@ mod tests {
 
         #[async_trait]
         impl Processor for Noting {
-            async fn process(&self, _state: &mut (), event: Event<'_>) -> Result<()> {
+            async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
                 if let Event::Decision { request, .. } = event {
-                    prompts::append_note(request, NOTE);
+                    prompts::append_note(&mut request.llm_request, NOTE);
                 }
                 Ok(())
             }
         }
 
-        let recorder = Arc::new(PromptRecorder::default());
-        let router = FallThrough::new(target_set(&["capable", "efficient"]))
+        let captured = Arc::new(Mutex::new(None));
+        let router = FallThrough::new()
             .with_processor(Arc::new(Noting))
-            .with_classifier(Arc::new(DefaultTarget::new("capable")));
+            .with_classifier(Arc::new(DefaultCategoryClassifier(Category::Any)));
 
-        let call = routed_prompt_call(&recorder, router).await?;
+        test_drive_with_models(
+            Arc::new(router),
+            Request {
+                llm_request: text_request(Some("auto".to_string()), "fix the build"),
+                raw_request: None,
+                metadata: None,
+            },
+            category_models(Category::Any, &["capable", "efficient"]),
+            capturing(Arc::clone(&captured)),
+        )
+        .await?;
+        let request = captured
+            .lock()
+            .take()
+            .ok_or_else(|| LibsyError::external("test", TestError("the model was never called")))?;
+        let messages: Vec<String> = request
+            .llm_request
+            .messages
+            .iter()
+            .filter_map(|message| message.text_content("|"))
+            .collect();
 
-        assert_eq!(call.messages, vec![format!("fix the build|{NOTE}")]);
-        assert!(call.instructions.is_empty(), "a note is not an instruction");
+        assert_eq!(
+            messages,
+            vec!["fix the build".to_string(), NOTE.to_string()]
+        );
+        assert!(
+            request.llm_request.instructions.is_empty(),
+            "a note is not an instruction"
+        );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_selected_category_leads_the_candidate_list() -> Result<()> {
+        use futures::StreamExt;
+
+        // The decision came from `capable`, so the rest of that category is tried before
+        // the models it does not contain.
+        let router = Arc::new(
+            FallThrough::new()
+                .with_classifier(Arc::new(DefaultCategoryClassifier(Category::Capable))),
+        );
+        let models = crate::RuntimeModels::new(
+            [
+                (Category::Capable, target_set(&["premium", "reasoning"])),
+                (Category::Any, target_set(&["fast", "premium", "reasoning"])),
+            ]
+            .into(),
+        );
+
+        let stream = router.run_stream(request(), Arc::new(models), State::default());
+        tokio::pin!(stream);
+        while let Some(step) = stream.next().await {
+            if let crate::Step::Done(outcome) = step? {
+                assert_eq!(
+                    outcome.selected_model_ids,
+                    target_set(&["premium", "reasoning", "fast"])
+                );
+                return Ok(());
+            }
+        }
+        Err(test_error("expected a Done step"))
     }
 
     #[tokio::test]
     async fn selected_target_leads_the_ordered_candidate_list() -> Result<()> {
         use futures::StreamExt;
 
-        let router = Arc::new(
-            FallThrough::<()>::new(target_set(&["weak", "mid", "strong"]))
-                .with_classifier(fixed(vec![score("mid", 0.9)])),
-        );
-        let stream = router.run_stream(request());
+        let router = Arc::new(FallThrough::new().with_classifier(fixed(vec![score("mid", 0.9)])));
+
+        let models = category_models(Category::Any, &["weak", "mid", "strong"]);
+        let stream = router.run_stream(request(), Arc::new(models.into()), State::default());
         tokio::pin!(stream);
         while let Some(step) = stream.next().await {
             if let crate::Step::Done(outcome) = step? {
@@ -655,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn argmax_picks_the_highest_confidence_target() -> Result<()> {
-        let router = FallThrough::<()>::new(target_set(&["strong", "weak"]))
+        let router = FallThrough::new()
             .with_classifier(fixed(vec![score("weak", 0.2), score("strong", 0.9)]));
         let (model, selected_model) = run_with(router, echo()).await?;
         assert_eq!(model, "strong");
@@ -666,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn falls_through_the_first_abstaining_classifier() -> Result<()> {
         // First classifier abstains (empty); the second decides.
-        let router = FallThrough::<()>::new(target_set(&["strong", "weak"]))
+        let router = FallThrough::new()
             .with_classifier(fixed(vec![]))
             .with_classifier(fixed(vec![score("weak", 1.0)]));
         let (model, _) = run_with(router, echo()).await?;
@@ -677,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn first_deciding_classifier_wins_the_cascade() -> Result<()> {
         // The first classifier decides; the second is never consulted.
-        let router = FallThrough::<()>::new(target_set(&["strong", "weak"]))
+        let router = FallThrough::new()
             .with_classifier(fixed(vec![score("strong", 0.6)]))
             .with_classifier(fixed(vec![score("weak", 1.0)]));
         let (model, _) = run_with(router, echo()).await?;
@@ -687,8 +692,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_abstaining_is_an_error() -> Result<()> {
-        let router =
-            FallThrough::<()>::new(target_set(&["strong", "weak"])).with_classifier(fixed(vec![]));
+        let router = FallThrough::new().with_classifier(fixed(vec![]));
         let error = run_with(router, echo())
             .await
             .err()
@@ -697,34 +701,6 @@ mod tests {
             error,
             LibsyError::AlgorithmError { message } if message == "every classifier abstained"
         ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn classifiers_receive_the_per_request_driver() -> Result<()> {
-        // A classifier that only decides when handed a driver — proving the cascade offers
-        // the per-request driver to every classifier (driver-backed ones need it).
-        struct NeedsDriver;
-
-        #[async_trait]
-        impl Classifier for NeedsDriver {
-            async fn score(
-                &self,
-                _state: &mut (),
-                _request: &mut Request,
-                driver: Option<&Driver>,
-            ) -> Result<(Classification, Option<Response>)> {
-                match driver {
-                    Some(_) => Ok((Classification::Scores(vec![score("strong", 1.0)]), None)),
-                    None => Err(test_error("expected a driver")),
-                }
-            }
-        }
-
-        let router = FallThrough::<()>::new(target_set(&["strong", "weak"]))
-            .with_classifier(Arc::new(NeedsDriver));
-        let (model, _) = run_with(router, echo()).await?;
-        assert_eq!(model, "strong");
         Ok(())
     }
 
@@ -738,7 +714,7 @@ mod tests {
 
         #[async_trait]
         impl Processor for RecordingProcessor {
-            async fn process(&self, _state: &mut (), event: Event<'_>) -> Result<()> {
+            async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
                 let kind = match event {
                     Event::Request { .. } => "request",
                     Event::Decision { .. } => "decision",
@@ -750,7 +726,7 @@ mod tests {
         }
 
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let router = FallThrough::<()>::new(target_set(&["strong", "weak"]))
+        let router = FallThrough::new()
             .with_processor(Arc::new(RecordingProcessor(seen.clone())))
             .with_classifier(fixed(vec![score("strong", 1.0)]));
         run_with(router, echo()).await?;
@@ -768,7 +744,7 @@ mod tests {
 
         #[async_trait]
         impl Processor for Appender {
-            async fn process(&self, _state: &mut (), event: Event<'_>) -> Result<()> {
+            async fn process(&self, _state: &mut State, event: Event<'_>) -> Result<()> {
                 if let Event::Request { request, .. } = event {
                     request
                         .llm_request
@@ -787,9 +763,9 @@ mod tests {
         impl Classifier for TrailClassifier {
             async fn score(
                 &self,
-                _state: &mut (),
+                _state: &mut State,
                 request: &mut Request,
-                _driver: Option<&Driver>,
+                _driver: &Driver,
             ) -> Result<(Classification, Option<Response>)> {
                 *self.0.lock() = request
                     .llm_request
@@ -807,8 +783,7 @@ mod tests {
 
         let seen_by_classifier = Arc::new(Mutex::new(Vec::new()));
         let seen_by_model = Arc::new(Mutex::new(None));
-        let targets = target_set(&["strong"]);
-        let router = FallThrough::new(targets)
+        let router = FallThrough::new()
             .with_processor(Arc::new(Appender("first")))
             .with_processor(Arc::new(Appender("second")))
             .with_classifier(Arc::new(TrailClassifier(seen_by_classifier.clone())));
@@ -835,19 +810,26 @@ mod tests {
 
     #[tokio::test]
     async fn state_is_shared_within_a_session_and_isolated_between_sessions() -> Result<()> {
-        #[derive(Default)]
-        struct TurnState {
-            count: u32,
+        use crate::core::state::StateValue;
+
+        fn count(state: &State) -> u32 {
+            match state.extra.get("count") {
+                Some(StateValue::Count(n)) => *n,
+                _ => 0,
+            }
         }
 
         // Increments the session turn count on every request.
         struct CountingProcessor;
 
         #[async_trait]
-        impl Processor<TurnState> for CountingProcessor {
-            async fn process(&self, state: &mut TurnState, event: Event<'_>) -> Result<()> {
+        impl Processor for CountingProcessor {
+            async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
                 if let Event::Request { .. } = event {
-                    state.count += 1;
+                    let next = count(state) + 1;
+                    state
+                        .extra
+                        .insert("count".to_string(), StateValue::Count(next));
                 }
                 Ok(())
             }
@@ -857,20 +839,20 @@ mod tests {
         struct ThresholdClassifier;
 
         #[async_trait]
-        impl Classifier<TurnState> for ThresholdClassifier {
+        impl Classifier for ThresholdClassifier {
             async fn score(
                 &self,
-                state: &mut TurnState,
+                state: &mut State,
                 _request: &mut Request,
-                _driver: Option<&Driver>,
+                _driver: &Driver,
             ) -> Result<(Classification, Option<Response>)> {
-                let target = if state.count >= 2 { "strong" } else { "weak" };
+                let target = if count(state) >= 2 { "strong" } else { "weak" };
                 Ok((Classification::Scores(vec![score(target, 1.0)]), None))
             }
         }
 
         let router = Arc::new(
-            FallThrough::<TurnState>::new_with_state(target_set(&["strong", "weak"]))
+            FallThrough::new_with_state()
                 .with_processor(Arc::new(CountingProcessor))
                 .with_classifier(Arc::new(ThresholdClassifier)),
         );
@@ -918,7 +900,7 @@ mod tests {
 
     #[tokio::test]
     async fn final_session_is_removed_when_routing_fails() {
-        let router = Arc::new(FallThrough::<u32>::new_with_state(target_set(&["strong"])));
+        let router = Arc::new(FallThrough::new_with_state());
         let final_request = Request {
             metadata: Some(Metadata {
                 session_id: Some("session-1".to_string()),
@@ -928,7 +910,13 @@ mod tests {
             ..request()
         };
 
-        let result = test_drive(router.clone(), final_request, echo()).await;
+        let result = test_drive_with_models(
+            router.clone(),
+            final_request,
+            category_models(Category::Any, &["strong"]),
+            echo(),
+        )
+        .await;
 
         assert!(matches!(result, Err(LibsyError::AlgorithmError { .. })));
         let states = router
@@ -941,7 +929,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_only_inactive_idle_sessions() {
-        let router = FallThrough::<u32>::new_with_state(target_set(&["strong"]));
+        let router = FallThrough::new_with_state();
         let _active_state = router
             .session_state(&request()) // session-1
             .expect("session state was inserted");

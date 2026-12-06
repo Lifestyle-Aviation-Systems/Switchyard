@@ -36,15 +36,16 @@ use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use switchyard_libsy::{
-    AffinityRouter, Algorithm, Classifier, ClassifyTrigger, Driver, LibsyError,
-    LlmClassifierConfig, LlmTaskClassifier, PickerMode, RoutingOutcome, StageRouter,
+    Algorithm, CapabilityJudgeConfig, ClassifierContractConfig, ClassifyTrigger,
+    DeescalationConfig, Driver, EscalationJudgeConfig, LibsyError, LlmCapabilityConfig,
+    LlmClassifierConfig, LlmTaskClassifier, PickerMode, RoutingOutcome, RuntimeModels, StageRouter,
     StageRouterConfig, Step, TaskClassifierConfig,
 };
 use switchyard_llm_client::{
     Backend, ClientRouter, HttpBackendConfig, ModelConfig, RunObservation, RunObserver,
     TranslatingLlmClient,
 };
-use switchyard_protocol::ModelId;
+use switchyard_protocol::{Category, ModelId};
 use switchyard_protocol::{
     ContentBlock, LlmRequest, LlmResponse, Message, Metadata, Request, Response, Role,
     RoutedLlmClient, ToolCall, ToolResult, Usage, WireFormat,
@@ -385,6 +386,7 @@ impl RoutedLlmClient for AffinityFallbackClient {
                     r#"{"crux":"bounded task","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#,
                 )),
                 metadata: None,
+                upstream_headers: http::HeaderMap::new(),
             });
         }
         if model == "affinity-fallback-weak" && !self.efficient_available.load(Ordering::Relaxed) {
@@ -396,6 +398,7 @@ impl RoutedLlmClient for AffinityFallbackClient {
         Ok(Response {
             llm_response: LlmResponse::Agg(text_response(Some(model.to_string()), "answer")),
             metadata: None,
+            upstream_headers: http::HeaderMap::new(),
         })
     }
 }
@@ -414,6 +417,7 @@ impl RoutedLlmClient for ClassifierClient {
         Ok(Response {
             llm_response: LlmResponse::Agg(text_response(Some(model_id.to_string()), completion)),
             metadata: None,
+            upstream_headers: http::HeaderMap::new(),
         })
     }
 }
@@ -443,16 +447,19 @@ impl RoutedLlmClient for JudgeClient {
                     "routed response",
                 )),
                 metadata: None,
+                upstream_headers: http::HeaderMap::new(),
             });
         }
         match &self.outcome {
             JudgeOutcome::CallFailure => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::INTERNAL_SERVER_ERROR,
                 body: format!(r#"{{"error":{{"message":"server error: {LEAKED_CONTENT}"}}}}"#),
+                headers: Box::default(),
             }),
             JudgeOutcome::Reply(text) => Ok(Response {
                 llm_response: LlmResponse::Agg(text_response(None, *text)),
                 metadata: None,
+                upstream_headers: http::HeaderMap::new(),
             }),
             JudgeOutcome::StreamDecodeFailure => Ok(Response {
                 llm_response: LlmResponse::Stream(
@@ -464,6 +471,7 @@ impl RoutedLlmClient for JudgeClient {
                     .boxed(),
                 ),
                 metadata: None,
+                upstream_headers: http::HeaderMap::new(),
             }),
         }
     }
@@ -485,6 +493,7 @@ impl RoutedLlmClient for UsageClient {
         Ok(Response {
             llm_response: LlmResponse::Agg(response),
             metadata: None,
+            upstream_headers: http::HeaderMap::new(),
         })
     }
 }
@@ -493,6 +502,7 @@ impl RoutedLlmClient for UsageClient {
 struct SingleCallAlgo {
     name: String,
     target_set: Vec<String>,
+    metadata: Option<switchyard_libsy::OutcomeMetadata>,
 }
 
 #[async_trait]
@@ -512,7 +522,19 @@ impl Algorithm for SingleCallAlgo {
             .ok_or(LibsyError::NoTargets)?
             .clone();
         tracing::info!("picked '{target}'");
-        Ok(RoutingOutcome::route_to(target.into(), Vec::new(), request))
+        // Include configured fallbacks so the exported model order can be checked.
+        let mut outcome = RoutingOutcome::route_to(
+            target.into(),
+            self.target_set
+                .iter()
+                .skip(1)
+                .cloned()
+                .map(ModelId::from)
+                .collect(),
+            request,
+        );
+        outcome.metadata = self.metadata.clone();
+        Ok(outcome)
     }
 }
 
@@ -566,6 +588,7 @@ fn algo(name: &str, model: &str) -> Arc<dyn Algorithm> {
     Arc::new(SingleCallAlgo {
         name: name.to_string(),
         target_set: vec![model.to_string()],
+        metadata: None,
     })
 }
 
@@ -576,25 +599,65 @@ async fn run(
     client: Arc<dyn RoutedLlmClient>,
     request: Request,
 ) -> switchyard_libsy::Result<(ModelId, Response)> {
-    switchyard_llm_client::run(algorithm, ClientRouter::single(client), request, None).await
+    switchyard_llm_client::run(
+        algorithm,
+        ClientRouter::single(client),
+        request,
+        Arc::new(RuntimeModels::default()),
+        None,
+    )
+    .await
 }
 
-fn classifier_router(
-    judge_model: &str,
-    efficient_model: &str,
-    capable_model: &str,
-) -> switchyard_libsy::Result<Arc<dyn Algorithm>> {
+fn classifier_router() -> switchyard_libsy::Result<Arc<dyn Algorithm>> {
     Ok(Arc::new(LlmTaskClassifier::new(
         LlmClassifierConfig::Capability {
-            judge_target: ModelId::from(judge_model),
-            efficient_target: ModelId::from(efficient_model),
-            capable_target: ModelId::from(capable_model),
             config: TaskClassifierConfig {
-                base_threshold: 0.5,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    ..LlmCapabilityConfig::default()
+                }),
+                fail_open: false,
                 ..TaskClassifierConfig::default()
             },
         },
     )?))
+}
+
+fn classifier_models(
+    judge_model: &str,
+    efficient_model: &str,
+    capable_model: &str,
+) -> Arc<RuntimeModels> {
+    Arc::new(RuntimeModels::new(
+        [
+            (Category::Judge, vec![judge_model.into()]),
+            (Category::Efficient, vec![efficient_model.into()]),
+            (Category::Capable, vec![capable_model.into()]),
+            (
+                Category::Any,
+                vec![efficient_model.into(), capable_model.into()],
+            ),
+        ]
+        .into(),
+    ))
+}
+
+async fn run_classifier(
+    judge_model: &str,
+    efficient_model: &str,
+    capable_model: &str,
+    client: Arc<dyn RoutedLlmClient>,
+    request: Request,
+) -> switchyard_libsy::Result<(ModelId, Response)> {
+    switchyard_llm_client::run(
+        classifier_router()?,
+        ClientRouter::single(client),
+        request,
+        classifier_models(judge_model, efficient_model, capable_model),
+        None,
+    )
+    .await
 }
 
 fn classifier_request() -> Request {
@@ -657,18 +720,24 @@ async fn affinity_warns_once_when_request_has_no_usable_identity() -> switchyard
     let _guard = serialize_test().lock().await;
     let (store, _, _, _, _) = telemetry();
     let event_count = store.events().len();
-    let router = AffinityRouter::new().with_message_hash_fallback();
-    let mut state = ();
-    let mut request = Request {
+    let router: Arc<dyn Algorithm> =
+        Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                message_hash_fallback: true,
+                ..TaskClassifierConfig::default()
+            },
+        })?);
+    let request = Request {
         llm_request: LlmRequest {
-            messages: vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Reasoning {
+            messages: vec![Message::new(
+                Role::User,
+                vec![ContentBlock::Reasoning {
                     text: "provider reasoning".to_string(),
                     signature: None,
                     details: Vec::new(),
                 }],
-            }],
+            )],
             ..LlmRequest::default()
         },
         raw_request: None,
@@ -676,7 +745,12 @@ async fn affinity_warns_once_when_request_has_no_usable_identity() -> switchyard
     };
 
     for _ in 0..2 {
-        router.score(&mut state, &mut request, None).await?;
+        let mut steps = router.clone().run_stream(
+            request.clone(),
+            classifier_models("warning/judge", "warning/efficient", "warning/capable"),
+            switchyard_libsy::State::default(),
+        );
+        let _ = steps.next().await;
     }
 
     let events = store.events();
@@ -699,19 +773,119 @@ async fn affinity_warns_once_when_request_has_no_usable_identity() -> switchyard
 }
 
 #[tokio::test]
+async fn stateful_escalation_warns_once_without_a_session_id() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    let event_count = store.events().len();
+    let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Escalation {
+        contract: ClassifierContractConfig::default(),
+        config: EscalationJudgeConfig::default(),
+        max_output_tokens: 64,
+        judge_deadline_ms: None,
+    })?) as Arc<dyn Algorithm>;
+    let client = Arc::new(JudgeClient {
+        judge_model: "warning-judge".into(),
+        outcome: JudgeOutcome::Reply(
+            r#"{"escalate":false,"category":"none","new_evidence":false,"reason":"progressing"}"#,
+        ),
+    }) as Arc<dyn RoutedLlmClient>;
+
+    for _ in 0..2 {
+        switchyard_llm_client::run(
+            router.clone(),
+            ClientRouter::single(client.clone()),
+            classifier_request(),
+            classifier_models("warning-judge", "warning-efficient", "warning-capable"),
+            None,
+        )
+        .await?;
+    }
+
+    let warnings = store.events()[event_count..]
+        .iter()
+        .filter(|event| {
+            event.target == "libsy"
+                && event.level == "WARN"
+                && event.fields.get("message").is_some_and(|message| {
+                    message.contains("stateful escalation has no session ID")
+                })
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deescalation_evidence_stays_pending_until_confirmed() -> switchyard_libsy::Result<()> {
+    // Shares the process-wide request gauge with the metrics tests, so take the same guard.
+    let _guard = serialize_test().lock().await;
+    let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Escalation {
+        contract: ClassifierContractConfig::default(),
+        config: EscalationJudgeConfig {
+            confirmations: 1,
+            deescalation: Some(DeescalationConfig {
+                strong_min_calls: 1,
+                strong_max_calls: None,
+                confirmations: 2,
+                weak_cooldown_calls: 0,
+            }),
+            ..EscalationJudgeConfig::default()
+        },
+        max_output_tokens: 64,
+        judge_deadline_ms: None,
+    })?) as Arc<dyn Algorithm>;
+    let client = |verdict| {
+        Arc::new(JudgeClient {
+            judge_model: "evidence-judge".into(),
+            outcome: JudgeOutcome::Reply(verdict),
+        }) as Arc<dyn RoutedLlmClient>
+    };
+    let request = request_with_metadata("evidence-session", "evidence-correlation");
+
+    switchyard_llm_client::run(
+        router.clone(),
+        ClientRouter::single(client(
+            r#"{"escalate":true,"category":"repetition","new_evidence":true,"reason":"stuck"}"#,
+        )),
+        request.clone(),
+        classifier_models("evidence-judge", "evidence-efficient", "evidence-capable"),
+        None,
+    )
+    .await?;
+    let outcome = switchyard_llm_client::decide(
+        router,
+        ClientRouter::single(client(
+            r#"{"escalate":false,"category":"none","new_evidence":false,"reason":"recovered"}"#,
+        )),
+        request,
+        classifier_models("evidence-judge", "evidence-efficient", "evidence-capable"),
+    )
+    .await?;
+
+    assert_eq!(outcome.selected_model_id()?.as_str(), "evidence-capable");
+    assert_eq!(
+        outcome.metadata.and_then(|metadata| metadata.evidence),
+        Some(json!({"source": "escalation", "verdict": "pending"}))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
 -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
+    let (_, exporter, provider, _, _) = telemetry();
+    let before = flushed_metrics(exporter, provider);
     let client = Arc::new(AffinityFallbackClient {
         calls: Mutex::new(Vec::new()),
         efficient_available: AtomicBool::new(false),
     });
     let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-        judge_target: "affinity-fallback-judge".into(),
-        efficient_target: "affinity-fallback-weak".into(),
-        capable_target: "affinity-fallback-strong".into(),
         config: TaskClassifierConfig {
-            base_threshold: 0.5,
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                base_threshold: 0.5,
+                ..LlmCapabilityConfig::default()
+            }),
             classify_trigger: ClassifyTrigger::NewSession,
             ..TaskClassifierConfig::default()
         },
@@ -722,6 +896,11 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
         Arc::clone(&router),
         ClientRouter::single(client.clone()),
         request.clone(),
+        classifier_models(
+            "affinity-fallback-judge",
+            "affinity-fallback-weak",
+            "affinity-fallback-strong",
+        ),
         None,
     )
     .await?;
@@ -731,10 +910,63 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
         Some("affinity-fallback-strong")
     );
 
+    // One client request makes two routed calls: a weak failure and a strong success.
+    let after = flushed_metrics(exporter, provider);
+    for (metric, model, expected) in [
+        ("switchyard.errors", "affinity-fallback-weak", 1),
+        ("switchyard.requests", "affinity-fallback-weak", 0),
+        ("switchyard.requests", "affinity-fallback-strong", 1),
+    ] {
+        let attrs = [("model", model)];
+        assert_eq!(
+            u64_counter_value(&after, metric, &attrs).unwrap_or_default()
+                - u64_counter_value(&before, metric, &attrs).unwrap_or_default(),
+            expected,
+            "{metric} for {model}"
+        );
+    }
+    for (metric, expected) in [
+        ("switchyard.total_requests", 2),
+        ("switchyard.total_errors", 1),
+    ] {
+        assert_eq!(
+            u64_gauge_value(&after, metric).unwrap_or_default()
+                - u64_gauge_value(&before, metric).unwrap_or_default(),
+            expected,
+            "{metric}"
+        );
+    }
+    for (model, outcome) in [
+        ("affinity-fallback-weak", "error"),
+        ("affinity-fallback-strong", "ok"),
+    ] {
+        assert_eq!(
+            u64_counter_value(
+                &after,
+                "switchyard.llm_calls",
+                &[
+                    ("algorithm", "llm_task_classifier"),
+                    ("selected_model", model),
+                    ("outcome", outcome)
+                ]
+            ),
+            Some(1)
+        );
+    }
+
     client.efficient_available.store(true, Ordering::Relaxed);
-    let (selected, second_response) =
-        switchyard_llm_client::run(router, ClientRouter::single(client.clone()), request, None)
-            .await?;
+    let (selected, second_response) = switchyard_llm_client::run(
+        router,
+        ClientRouter::single(client.clone()),
+        request,
+        classifier_models(
+            "affinity-fallback-judge",
+            "affinity-fallback-weak",
+            "affinity-fallback-strong",
+        ),
+        None,
+    )
+    .await?;
     assert_eq!(selected, "affinity-fallback-weak");
     assert_eq!(
         second_response.served_model().map(ModelId::as_str),
@@ -753,7 +985,8 @@ async fn affinity_keeps_the_algorithm_selection_after_client_fallback()
 }
 
 #[tokio::test]
-async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_libsy::Result<()> {
+async fn successful_run_records_metrics_spans_and_outcome_metadata() -> switchyard_libsy::Result<()>
+{
     let _guard = serialize_test().lock().await;
     let (store, exporter, provider, span_exporter, _) = telemetry();
     const ALGO: &str = "obs-success-algo";
@@ -764,16 +997,21 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
     let total_errors_before =
         u64_gauge_value(&before, "switchyard.total_errors").unwrap_or_default();
 
-    let client = Arc::new(UsageClient {
-        usage: Usage {
-            input_tokens: Some(11),
-            output_tokens: Some(7),
-            total_tokens: Some(25),
-            reasoning_tokens: Some(2),
-            cost: None,
-            cache: Usage::cache_details(Some(3), Some(4)),
-        },
-    }) as Arc<dyn RoutedLlmClient>;
+    let mut usage = Usage {
+        input_tokens: Some(11),
+        output_tokens: Some(7),
+        total_tokens: Some(25),
+        reasoning_tokens: Some(2),
+        cache: Usage::cache_details(Some(3), Some(4)),
+        provider_cost: None,
+        cost_details: None,
+    };
+    usage
+        .cache
+        .as_mut()
+        .expect("cache details")
+        .cache_creation_1h_input_tokens = Some(2);
+    let client = Arc::new(UsageClient { usage }) as Arc<dyn RoutedLlmClient>;
     let mut request = request_with_metadata("obs-session-1", "obs-corr-1");
     request.llm_request.sampling.temperature = Some(0.25);
     request.llm_request.sampling.top_p = Some(0.9);
@@ -781,7 +1019,21 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
     request.llm_request.output.max_output_tokens = Some(512);
     request.llm_request.output.response_format = Some(json!({"type": "json_schema"}));
     request.llm_request.reasoning.effort = Some("high".to_string());
-    let (selected_model, _response) = run(algo(ALGO, MODEL), client, request).await?;
+    let metadata = switchyard_libsy::OutcomeMetadata::new(
+        ALGO.to_string(),
+        Some(json!({
+            "source": "llm-classifier", "score": 0.9, "threshold": 0.5,
+            "capable_score": 0.7, "capable_threshold": 0.6,
+            "verdict": "continue", "trigger": "turn", "reason_code": "test",
+            "confidence": "wrong type", "unknown": LEAKED_CONTENT,
+        })),
+    );
+    let algorithm = Arc::new(SingleCallAlgo {
+        name: ALGO.to_string(),
+        target_set: vec![MODEL.to_string(), "obs-fallback-model".to_string()],
+        metadata: Some(metadata.clone()),
+    });
+    let (selected_model, _response) = run(algorithm, client, request).await?;
     assert_eq!(selected_model, MODEL);
 
     // Metrics: run/call counters and latency histograms keyed by algorithm,
@@ -849,6 +1101,53 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
     // llm_call span carrying the selection, outcome, and token counts.
     let spans = store.spans();
     let run_span = find_span(&spans, "libsy.run", "algorithm", ALGO);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.name == "libsy.run"
+                && span.fields.get("algorithm").map(String::as_str) == Some(ALGO))
+            .count(),
+        1
+    );
+    for (field, expected) in [
+        ("outcome_id", metadata.outcome_id()),
+        ("evidence.source", "llm-classifier"),
+        ("evidence.score", "0.9"),
+        ("evidence.threshold", "0.5"),
+        ("evidence.capable_score", "0.7"),
+        ("evidence.capable_threshold", "0.6"),
+        ("evidence.verdict", "continue"),
+        ("evidence.trigger", "turn"),
+        ("evidence.reason_code", "test"),
+    ] {
+        assert_eq!(
+            run_span.fields.get(field).map(String::as_str),
+            Some(expected),
+            "{field}"
+        );
+    }
+    assert!(!run_span.fields.contains_key("evidence.confidence"));
+    assert!(!format!("{run_span:?}").contains(LEAKED_CONTENT));
+    let exported = span_exporter.get_finished_spans().expect("exported spans");
+    let exported_run = exported
+        .iter()
+        .find(|span| {
+            span.name == "libsy.run"
+                && otel_attribute(span, "outcome_id")
+                    .is_some_and(|id| id.as_str() == metadata.outcome_id())
+        })
+        .expect("outcome span exported");
+    assert_eq!(
+        otel_attribute(exported_run, "evidence.score"),
+        Some(&OtelValue::F64(0.9))
+    );
+    assert_eq!(
+        otel_attribute(exported_run, "selected_model_ids"),
+        Some(&OtelValue::Array(OtelArray::String(vec![
+            MODEL.into(),
+            "obs-fallback-model".into()
+        ]),))
+    );
     assert_eq!(run_span.parent, None);
     assert_eq!(
         run_span.fields.get("session_id").map(String::as_str),
@@ -886,13 +1185,7 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
         run_span.fields.get("agent_role").map(String::as_str),
         Some("reviewer")
     );
-    // Host-defined labels ride in generically via Metadata.extra_metadata.
-    assert!(
-        run_span
-            .fields
-            .get("extra_metadata")
-            .is_some_and(|extra| extra.contains("tenant") && extra.contains("obs-tenant-1"))
-    );
+    assert!(!run_span.fields.contains_key("extra_metadata"));
 
     // The default-client serve inside `run` gets its own client-call span.
     let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
@@ -929,6 +1222,7 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
         ("gen_ai.usage.output_tokens", "7"),
         ("gen_ai.usage.cache_read.input_tokens", "3"),
         ("gen_ai.usage.cache_creation.input_tokens", "4"),
+        ("gen_ai.usage.cache_creation_1h.input_tokens", "2"),
         ("gen_ai.usage.reasoning.output_tokens", "2"),
     ] {
         assert_eq!(
@@ -986,6 +1280,12 @@ async fn successful_run_records_metrics_spans_and_decision_log() -> switchyard_l
     // The algorithm logs why it made the decision.
     let events = store.events();
     assert!(
+        !events.iter().any(
+            |event| event.fields.get("algorithm").map(String::as_str) == Some(ALGO)
+                && event.fields.get("message").map(String::as_str) == Some("routing decision")
+        )
+    );
+    assert!(
         events.iter().any(|event| {
             event.level == "INFO"
                 && event
@@ -1032,6 +1332,10 @@ async fn client_call_span_records_the_upstream_provider() -> switchyard_libsy::R
                 extra_headers: BTreeMap::new(),
                 extra_body: BTreeMap::new(),
                 max_retries: 0,
+                omit_body_fields: std::collections::BTreeSet::new(),
+                reasoning_effort: None,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
             }),
             None,
         )])
@@ -1077,6 +1381,7 @@ async fn client_call_span_names_the_configured_target() -> switchyard_libsy::Res
         algo(ALGO, MODEL),
         clients,
         request_with_metadata("obs-target-name-session", "obs-target-name-corr"),
+        Arc::new(RuntimeModels::default()),
         None,
     )
     .await?;
@@ -1098,35 +1403,33 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
     let (_, exporter, provider, _, _) = telemetry();
     const STRONG: &str = "obs-stage-strong";
     const WEAK: &str = "obs-stage-weak";
-    let target = |name: &str| name.to_string();
-    let algorithm = Arc::new(StageRouter::new(
-        target(STRONG).into(),
-        target(WEAK).into(),
-        StageRouterConfig::new(PickerMode::EfficientFirst, 0.5),
-    )?) as Arc<dyn Algorithm>;
+    let algorithm = Arc::new(StageRouter::new(StageRouterConfig::new(
+        PickerMode::EfficientFirst,
+        0.5,
+    ))?) as Arc<dyn Algorithm>;
     let request = Request {
         llm_request: LlmRequest {
             model: Some("auto".to_string()),
             messages: vec![
                 Message::text(Role::User, "fix the build"),
-                Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::ToolCall(ToolCall {
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolCall(ToolCall {
                         id: "call_1".to_string(),
                         name: "Bash".to_string(),
                         arguments: json!({"command": "cargo test"}),
                     })],
-                },
-                Message {
-                    role: Role::Tool,
-                    content: vec![ContentBlock::ToolResult(ToolResult {
+                ),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
                         tool_call_id: "call_1".to_string(),
                         content: vec![ContentBlock::Text {
                             text: "fatal runtime error: out of memory".to_string(),
                         }],
                         is_error: Some(true),
                     })],
-                },
+                ),
             ],
             ..LlmRequest::default()
         },
@@ -1141,7 +1444,24 @@ async fn stage_router_records_algorithm_owned_metrics() -> switchyard_libsy::Res
         usage: Usage::default(),
     }) as Arc<dyn RoutedLlmClient>;
 
-    let (selected_model, _) = run(algorithm, client, request).await?;
+    let (selected_model, _) = switchyard_llm_client::run(
+        algorithm,
+        ClientRouter::single(client),
+        request,
+        Arc::new(RuntimeModels::new(
+            [
+                (Category::Capable, vec![ModelId::from(STRONG)]),
+                (Category::Efficient, vec![ModelId::from(WEAK)]),
+                (
+                    Category::Any,
+                    vec![ModelId::from(STRONG), ModelId::from(WEAK)],
+                ),
+            ]
+            .into(),
+        )),
+        None,
+    )
+    .await?;
     assert_eq!(selected_model, STRONG);
 
     let snapshots = flushed_metrics(exporter, provider);
@@ -1182,6 +1502,7 @@ async fn observed_run_reports_one_successful_routed_call() -> switchyard_libsy::
         algo(ALGO, MODEL),
         ClientRouter::single(client),
         request_with_metadata("observed-session", "observed-correlation"),
+        Arc::new(RuntimeModels::default()),
         Some(observer),
     )
     .await?;
@@ -1194,17 +1515,51 @@ async fn observed_run_reports_one_successful_routed_call() -> switchyard_libsy::
         Some(Some(MODEL))
     );
     let observations = observations.lock();
-    assert_eq!(observations.len(), 2);
-    let RunObservation::AnswerCall(observation) = &observations[0] else {
+    // Outcome metadata precedes the answer call and final overhead observation.
+    assert_eq!(observations.len(), 3);
+    let RunObservation::Outcome(metadata) = &observations[0] else {
+        return Err(test_error("expected an outcome observation"));
+    };
+    assert_eq!(metadata.algorithm, ALGO);
+    let RunObservation::AnswerCall(observation) = &observations[1] else {
         return Err(test_error("expected an answer-call observation"));
     };
     assert_eq!(observation.selected_model, MODEL);
     assert!(observation.is_success);
     assert!(observation.usage.is_some());
     assert!(matches!(
-        observations[1],
+        observations[2],
         RunObservation::RoutingOverhead(_)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn answered_routing_call_keeps_its_execution_phase() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    const ALGO: &str = "answered-routing-call";
+    const MODEL: &str = "answer-from-routing";
+
+    switchyard_llm_client::run(
+        Arc::new(RoutingCallAlgo {
+            name: ALGO.to_string(),
+            target: MODEL.into(),
+        }),
+        ClientRouter::single(Arc::new(UsageClient {
+            usage: Usage::default(),
+        })),
+        request_with_metadata("answered-routing-session", "answered-routing-correlation"),
+        Arc::new(RuntimeModels::default()),
+        None,
+    )
+    .await?;
+
+    let span = find_span(&store.spans(), "libsy.client_call", "selected_model", MODEL);
+    assert_eq!(
+        span.fields.get("switchyard.call_phase").map(String::as_str),
+        Some("routing")
+    );
     Ok(())
 }
 
@@ -1214,27 +1569,198 @@ struct StreamingUsageClient;
 #[async_trait]
 impl RoutedLlmClient for StreamingUsageClient {
     async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
-        let usage = Usage {
-            input_tokens: Some(13),
-            output_tokens: Some(5),
-            cache: Usage::cache_details(Some(8), None),
-            cost: Some(0.00012745),
-            ..Usage::default()
-        };
-        let chunks = vec![Ok(LlmResponseStreamEvent::new(vec![
-            LlmResponseChunk::MessageStart {
-                id: Some("obs-stream-response".to_string()),
-                model: request.model_id().map(|s| s.to_string()),
-            },
-            LlmResponseChunk::Usage(usage),
-            LlmResponseChunk::MessageStop {
-                reason: Some("end_turn".to_string()),
-            },
-        ]))];
+        let engine = switchyard_translation::TranslationEngine::default();
+        let mut state = switchyard_translation::StreamTranslationState::new(
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiChat,
+        );
+        let chunks = [
+            json!({"id": "", "model": request.model_id(), "choices": []}),
+            json!({"id": "", "choices": [{"index": 0, "delta": {"content": "hello"}}]}),
+            json!({"id": "obs-stream-response", "choices": []}),
+            json!({"id": "obs-stream-response", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 21, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 8}, "cost": 0.00012745}}),
+        ].into_iter().map(|event| {
+            Ok(engine.decode_stream_event(&mut state, WireFormat::OpenAiChat, event)
+                .expect("valid Chat fixture"))
+        }).collect::<Vec<_>>();
         Ok(Response {
             llm_response: LlmResponse::Stream(Box::pin(futures::stream::iter(chunks))),
             metadata: None,
+            upstream_headers: http::HeaderMap::new(),
         })
+    }
+}
+
+#[tokio::test]
+async fn buffered_routing_closes_observation_before_replay() -> switchyard_libsy::Result<()> {
+    use tracing::Instrument;
+
+    let _guard = serialize_test().lock().await;
+    let (_, _, _, exporter, _) = telemetry();
+    for drain in [false, true] {
+        let model = if drain {
+            "routing-replay-drained"
+        } else {
+            "routing-replay-dropped"
+        };
+        let mut request = request_with_metadata(model, model);
+        request.llm_request.stream = true;
+        let (_, response) = run(
+            Arc::new(RoutingCallAlgo {
+                name: model.into(),
+                target: model.into(),
+            }),
+            Arc::new(StreamingUsageClient),
+            request,
+        )
+        .instrument(tracing::info_span!(
+            "buffered-workflow",
+            gen_ai.request.model = model
+        ))
+        .await?;
+
+        // Upstream I/O is complete, so usage and parentage must export before replay.
+        let call = find_otel_span(exporter, &format!("chat {model}"), model);
+        let workflow = find_otel_span(exporter, "buffered-workflow", model);
+        assert_eq!(call.parent_span_id, workflow.span_context.span_id());
+        for (field, tokens) in [
+            ("gen_ai.usage.input_tokens", 21),
+            ("gen_ai.usage.output_tokens", 5),
+        ] {
+            assert_eq!(otel_attribute(&call, field), Some(&OtelValue::I64(tokens)));
+        }
+        let count = exporter.get_finished_spans().expect("exported spans").len();
+        if drain {
+            let replay = response
+                .llm_response
+                .into_agg()
+                .await
+                .expect("valid replay");
+            assert_eq!(
+                replay.outputs[0].content,
+                vec![ContentBlock::Text {
+                    text: "hello".into()
+                }]
+            );
+        } else {
+            drop(response);
+        }
+        assert_eq!(
+            exporter.get_finished_spans().expect("exported spans").len(),
+            count,
+            "consuming or dropping replay must not export another observation"
+        );
+    }
+    Ok(())
+}
+
+fn context_window_error(request: &Request) -> LlmClientError {
+    LlmClientError::ContextWindowExceeded {
+        model: request.model_id().unwrap_or_default(),
+        message: LEAKED_CONTENT.into(),
+    }
+}
+
+enum FailingStreamClient {
+    InBand,
+    UpstreamHttp,
+    ContextWindow,
+}
+
+#[async_trait]
+impl RoutedLlmClient for FailingStreamClient {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        let failure = match self {
+            Self::InBand => Ok(LlmResponseChunk::StreamError {
+                message: LEAKED_CONTENT.into(),
+            }
+            .into()),
+            Self::UpstreamHttp => Err(LlmClientError::UpstreamHttp {
+                status: http::StatusCode::BAD_GATEWAY,
+                body: LEAKED_CONTENT.into(),
+                headers: Box::default(),
+            }),
+            Self::ContextWindow => Err(context_window_error(&request)),
+        };
+        Ok(Response {
+            llm_response: LlmResponse::Stream(
+                futures::stream::iter([
+                    Ok(LlmResponseChunk::Usage(Usage {
+                        input_tokens: Some(11),
+                        output_tokens: Some(3),
+                        ..Usage::default()
+                    })
+                    .into()),
+                    failure,
+                ])
+                .boxed(),
+            ),
+            metadata: None,
+            upstream_headers: http::HeaderMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn routing_stream_error_is_recorded_once_without_upstream_body() {
+    let _guard = serialize_test().lock().await;
+    let (_, _, _, exporter, _) = telemetry();
+    for (client, model, error_type, error) in [
+        (
+            FailingStreamClient::InBand,
+            "routing-in-band-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::UpstreamHttp,
+            "routing-http-stream-error",
+            "502",
+            "upstream HTTP 502",
+        ),
+        (
+            FailingStreamClient::ContextWindow,
+            "routing-context-window-stream",
+            "context_window_exceeded",
+            "context window exceeded for model routing-context-window-stream",
+        ),
+    ] {
+        let mut request = request_with_metadata(model, model);
+        request.llm_request.stream = true;
+        assert!(
+            run(
+                Arc::new(RoutingCallAlgo {
+                    name: model.into(),
+                    target: model.into()
+                }),
+                Arc::new(client),
+                request,
+            )
+            .await
+            .is_err()
+        );
+        let call = find_otel_span(exporter, &format!("chat {model}"), model);
+        for (key, expected) in [
+            ("outcome", OtelValue::String("error".into())),
+            ("error.type", OtelValue::String(error_type.into())),
+            ("error", OtelValue::String(error.into())),
+            ("gen_ai.usage.input_tokens", OtelValue::I64(11)),
+            ("gen_ai.usage.output_tokens", OtelValue::I64(3)),
+        ] {
+            let values: Vec<_> = call
+                .attributes
+                .iter()
+                .filter(|attr| attr.key.as_str() == key)
+                .map(|attr| attr.value.clone())
+                .collect();
+            assert_eq!(
+                values,
+                vec![expected],
+                "{key} must be exported exactly once"
+            );
+        }
+        assert!(!format!("{:?}", call.attributes).contains(LEAKED_CONTENT));
     }
 }
 
@@ -1246,6 +1772,15 @@ impl RoutedLlmClient for TimeoutClient {
         Err(LlmClientError::Timeout {
             source: Box::new(TestError("upstream timed out")),
         })
+    }
+}
+
+struct BufferedErrorClient(fn(&Request) -> LlmClientError);
+
+#[async_trait]
+impl RoutedLlmClient for BufferedErrorClient {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        Err((self.0)(&request))
     }
 }
 
@@ -1262,11 +1797,41 @@ async fn streamed_usage_updates_the_client_call_span() -> switchyard_libsy::Resu
     let LlmResponse::Stream(mut stream) = response.llm_response else {
         return Err(test_error("expected a streamed response"));
     };
+    let engine = switchyard_translation::TranslationEngine::default();
+    let mut translated = switchyard_translation::StreamTranslationState::new(
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+    );
+    let mut events = Vec::new();
     while let Some(item) = stream.next().await {
-        if let Err(error) = item {
-            panic!("unexpected stream error: {error}");
-        }
+        events.extend(
+            engine
+                .encode_stream_event(
+                    &mut translated,
+                    WireFormat::OpenAiResponses,
+                    item.expect("valid stream"),
+                )
+                .expect("valid translation"),
+        );
     }
+    events.extend(
+        engine
+            .finish_stream(&mut translated, WireFormat::OpenAiResponses)
+            .expect("valid finish"),
+    );
+    let created = events
+        .iter()
+        .find(|e| e["type"] == "response.created")
+        .expect("created");
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .expect("completed");
+    assert_eq!(created["response"]["id"], completed["response"]["id"]);
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "hello"
+    );
 
     let spans = store.spans();
     let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
@@ -1292,7 +1857,7 @@ async fn streamed_usage_updates_the_client_call_span() -> switchyard_libsy::Resu
     assert!(matches!(
         otel_attribute(&otel_span, "gen_ai.response.finish_reasons"),
         Some(OtelValue::Array(OtelArray::String(reasons)))
-            if reasons.len() == 1 && reasons[0].as_str() == "end_turn"
+            if reasons.len() == 1 && reasons[0].as_str() == "stop"
     ));
     Ok(())
 }
@@ -1349,6 +1914,52 @@ async fn typed_client_failure_records_semantic_error_type() {
     );
 }
 
+#[tokio::test]
+async fn buffered_client_error_is_redacted_from_the_client_call_span() {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    for (model, error_type, client) in [
+        (
+            "obs-host-error-model",
+            "host",
+            BufferedErrorClient(|_| LlmClientError::Host {
+                source: Box::new(TestError(LEAKED_CONTENT)),
+            }),
+        ),
+        (
+            "obs-context-window-model",
+            "context_window_exceeded",
+            BufferedErrorClient(context_window_error),
+        ),
+    ] {
+        let result = run(
+            algo(model, model),
+            Arc::new(client),
+            request_with_metadata(model, model),
+        )
+        .await;
+        let span = find_span(&store.spans(), "libsy.client_call", "selected_model", model);
+        assert_eq!(
+            span.fields.get("error.type").map(String::as_str),
+            Some(error_type)
+        );
+        assert!(!format!("{span:?}").contains(LEAKED_CONTENT), "{span:?}");
+        if error_type == "context_window_exceeded" {
+            assert!(matches!(
+                result,
+                Err(LibsyError::ClientCall {
+                    source: LlmClientError::ContextWindowExceeded { message, .. },
+                    ..
+                }) if message == LEAKED_CONTENT
+            ));
+            assert!(
+                span.fields["error"].contains("context window exceeded"),
+                "{span:?}"
+            );
+        }
+    }
+}
+
 /// Verifies that the client span retains the HTTP status without the upstream body.
 #[tokio::test]
 async fn upstream_body_is_redacted_from_the_client_call_span() -> switchyard_libsy::Result<()> {
@@ -1359,12 +1970,21 @@ async fn upstream_body_is_redacted_from_the_client_call_span() -> switchyard_lib
         judge_model: JUDGE.into(),
         outcome: JudgeOutcome::CallFailure,
     }) as Arc<dyn RoutedLlmClient>;
-    run(
-        classifier_router(JUDGE, "redaction-weak", "redaction-strong")?,
+    let result = run_classifier(
+        JUDGE,
+        "redaction-weak",
+        "redaction-strong",
         client,
         classifier_request(),
     )
-    .await?;
+    .await;
+    assert!(matches!(
+        result,
+        Err(LibsyError::ClientCall {
+            source: LlmClientError::UpstreamHttp { status, body, .. },
+            ..
+        }) if status == http::StatusCode::INTERNAL_SERVER_ERROR && body.contains(LEAKED_CONTENT)
+    ));
 
     let spans = store.spans();
     let client_span = find_span(&spans, "libsy.client_call", "selected_model", JUDGE);
@@ -1379,11 +1999,159 @@ async fn upstream_body_is_redacted_from_the_client_call_span() -> switchyard_lib
         .unwrap_or("");
     assert!(error.contains("upstream HTTP 500"), "{client_span:?}");
     assert!(!error.contains(LEAKED_CONTENT), "{client_span:?}");
+    assert!(!spans.iter().any(|span| {
+        span.name == "libsy.client_call"
+            && matches!(
+                span.fields.get("selected_model").map(String::as_str),
+                Some("redaction-weak" | "redaction-strong")
+            )
+    }));
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_call_records_error_outcome_and_warn_logs() -> switchyard_libsy::Result<()> {
+async fn decision_calls_record_each_terminal_path_once() -> switchyard_libsy::Result<()> {
+    use switchyard_protocol::{DecisionRequest, DecisionResponse};
+
+    let _guard = serialize_test().lock().await;
+    let (store, exporter, provider, _, _) = telemetry();
+    struct DecisionAlgo(String);
+
+    #[async_trait]
+    impl Algorithm for DecisionAlgo {
+        fn name(&self) -> &str {
+            &self.0
+        }
+
+        async fn route(
+            self: Arc<Self>,
+            driver: Driver,
+            request: Request,
+        ) -> switchyard_libsy::Result<RoutingOutcome> {
+            driver
+                .call_decision(
+                    DecisionRequest {
+                        model: None,
+                        input: json!(LEAKED_CONTENT),
+                        questions: Default::default(),
+                    },
+                    self.0.clone().into(),
+                )
+                .await?;
+            Ok(RoutingOutcome::route_to("answer".into(), vec![], request))
+        }
+    }
+
+    for mode in ["reply", "error", "fail", "drop", "cancel"] {
+        let algorithm = format!("obs-decision-{mode}");
+        let name = algorithm.as_str();
+        let mut stream = Box::pin(Arc::new(DecisionAlgo(algorithm.clone())).run_stream(
+            request_with_metadata("decision-session", "decision-correlation"),
+            Arc::new(RuntimeModels::default()),
+            switchyard_libsy::State::default(),
+        ));
+        let Some(Ok(Step::CallDecision(call))) = stream.next().await else {
+            return Err(test_error("expected a decision call"));
+        };
+        assert_eq!(
+            u64_counter_value(
+                &flushed_metrics(exporter, provider),
+                "switchyard.decision_calls",
+                &[("algorithm", name)],
+            ),
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if mode == "cancel" {
+            drop(stream);
+            drop(call);
+        } else {
+            match mode {
+                "reply" => {
+                    call.respond(std::future::ready(Ok(DecisionResponse {
+                        id: Some("decision-response".into()),
+                        model: Some("provider-model".into()),
+                        answers: Default::default(),
+                        usage: Usage {
+                            input_tokens: Some(42),
+                            output_tokens: Some(5),
+                            ..Usage::default()
+                        },
+                    })))
+                    .await?
+                }
+                "error" => {
+                    call.respond(std::future::ready(Err(test_error(LEAKED_CONTENT))))
+                        .await?
+                }
+                "fail" => assert!(call.fail(test_error(LEAKED_CONTENT)).is_err()),
+                "drop" => drop(call),
+                _ => unreachable!(),
+            }
+            while stream.next().await.is_some() {}
+        }
+        let outcome = if mode == "reply" { "ok" } else { "error" };
+        let attrs = [
+            ("algorithm", name),
+            ("selected_model", name),
+            ("outcome", outcome),
+        ];
+        let snapshots = flushed_metrics(exporter, provider);
+        assert_eq!(
+            u64_counter_value(&snapshots, "switchyard.decision_calls", &attrs),
+            Some(1)
+        );
+        assert_eq!(
+            u64_counter_value(
+                &snapshots,
+                "switchyard.decision_calls",
+                &[
+                    ("algorithm", name),
+                    ("outcome", if mode == "reply" { "error" } else { "ok" })
+                ],
+            ),
+            None,
+        );
+        assert_eq!(
+            f64_histogram_count(&snapshots, "switchyard.decision_call_duration_ms", &attrs),
+            Some(1)
+        );
+        assert!(
+            f64_histogram_sum_ms(&snapshots, "switchyard.decision_call_duration_ms", &attrs)
+                .unwrap_or(0)
+                >= 10
+        );
+        assert_eq!(
+            u64_counter_value(&snapshots, "switchyard.llm_calls", &[("algorithm", name)]),
+            None
+        );
+
+        let span = find_span(&store.spans(), "libsy.decision_call", "algorithm", name);
+        assert_eq!(span.parent.as_deref(), Some("libsy.run"));
+        assert_eq!(
+            span.fields.get("outcome").map(String::as_str),
+            Some(outcome)
+        );
+        for (field, value) in [
+            ("input_tokens", "42"),
+            ("output_tokens", "5"),
+            ("gen_ai.response.id", "decision-response"),
+            ("gen_ai.response.model", "provider-model"),
+        ] {
+            assert_eq!(
+                span.fields.get(field).map(String::as_str),
+                (mode == "reply").then_some(value)
+            );
+        }
+        assert!(!span.fields.contains_key("total_tokens"));
+        assert!(!span.fields.contains_key("error"));
+        assert!(!format!("{span:?}").contains(LEAKED_CONTENT));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_call_records_metrics_without_error_details() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
     let (store, exporter, provider, _, _) = telemetry();
     const ALGO: &str = "obs-failure-algo";
@@ -1393,19 +2161,31 @@ async fn failed_call_records_error_outcome_and_warn_logs() -> switchyard_libsy::
         name: ALGO.to_string(),
         target: MODEL.into(),
     });
-    let stream = algorithm.run_stream(request_with_metadata("obs-session-2", "obs-corr-2"));
+    let stream = algorithm.run_stream(
+        request_with_metadata("obs-session-2", "obs-corr-2"),
+        Arc::new(RuntimeModels::default()),
+        switchyard_libsy::State::default(),
+    );
     tokio::pin!(stream);
 
     let mut saw_error_step = false;
     while let Some(step) = stream.next().await {
         match step {
-            Ok(Step::CallModel(call)) => {
-                call.respond(Err(test_error("synthetic upstream failure")))?;
+            Ok(Step::CallModel(mut call)) => {
+                call.recover_errors = true;
+                call.respond(std::future::ready(Err(test_error(
+                    "synthetic upstream failure",
+                ))))
+                .await?;
             }
+            Ok(Step::CallDecision(_)) => return Err(test_error("unexpected decision call")),
             Ok(Step::Done(_)) => {
                 return Err(test_error("expected the failed call to fail the run"));
             }
-            Err(_) => saw_error_step = true,
+            Err(error) => {
+                assert!(error.to_string().contains("synthetic upstream failure"));
+                saw_error_step = true;
+            }
         }
     }
     assert!(
@@ -1440,58 +2220,34 @@ async fn failed_call_records_error_outcome_and_warn_logs() -> switchyard_libsy::
         None
     );
 
-    // Spans: both spans carry outcome=error and the propagated error text.
+    // Error details remain with the caller, while operational status is preserved.
     let spans = store.spans();
     let run_span = find_span(&spans, "libsy.run", "algorithm", ALGO);
     assert_eq!(
         run_span.fields.get("outcome").map(String::as_str),
         Some("error")
     );
-    assert!(
-        run_span
-            .fields
-            .get("error")
-            .is_some_and(|error| error.contains("synthetic upstream failure"))
-    );
+    assert!(!run_span.fields.contains_key("error"));
+    assert!(!run_span.fields.contains_key("outcome_id"));
     let call_span = find_span(&spans, "libsy.llm_call", "selected_model", MODEL);
     assert_eq!(
         call_span.fields.get("outcome").map(String::as_str),
         Some("error")
     );
 
-    // Structured logs warn once for the failed call and failed run.
+    assert_eq!(call_span.parent.as_deref(), Some("libsy.run"));
+    assert!(!call_span.fields.contains_key("error"));
+
     let events = store.events();
-    assert!(
-        events.iter().any(|event| {
-            event.target == "libsy"
-                && event.level == "WARN"
-                && event.fields.get("selected_model").map(String::as_str) == Some(MODEL)
-                && event
-                    .fields
-                    .get("message")
-                    .is_some_and(|message| message.contains("model call failed"))
-        }),
-        "no call-failure log for {MODEL} in {events:?}"
-    );
-    assert!(
-        events.iter().any(|event| {
-            event.target == "libsy"
-                && event.level == "WARN"
-                && event.fields.get("algorithm").map(String::as_str) == Some(ALGO)
-                && event
-                    .fields
-                    .get("message")
-                    .is_some_and(|message| message.contains("algorithm run failed"))
-        }),
-        "no run-failure log for {ALGO} in {events:?}"
-    );
+    assert!(!events.iter().any(|event| event.target == "libsy"
+        && event.fields.get("algorithm").map(String::as_str) == Some(ALGO)));
     Ok(())
 }
 
 #[tokio::test]
 async fn classifier_metrics_count_routing_and_answer_calls_once() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
-    let (_store, exporter, provider, _, _) = telemetry();
+    let (store, exporter, provider, _, _) = telemetry();
     let before = flushed_metrics(exporter, provider);
     let total_requests_before =
         u64_gauge_value(&before, "switchyard.total_requests").unwrap_or_default();
@@ -1501,11 +2257,17 @@ async fn classifier_metrics_count_routing_and_answer_calls_once() -> switchyard_
         classifier_delay: Duration::from_millis(60),
         routed_delay: Duration::from_millis(200),
     }) as Arc<dyn RoutedLlmClient>;
-    let router = classifier_router("classifier", "weak", "strong")?;
-
-    let (selected_model, _response) = run(router, client, classifier_request()).await?;
+    let (selected_model, _response) =
+        run_classifier("classifier", "weak", "strong", client, classifier_request()).await?;
 
     assert_eq!(selected_model, "weak");
+
+    let spans = store.spans();
+    let span = find_span(&spans, "libsy.client_call", "selected_model", "weak");
+    assert_eq!(
+        span.fields.get("switchyard.call_phase").map(String::as_str),
+        Some("completion")
+    );
 
     let snapshots = flushed_metrics(exporter, provider);
     assert_eq!(
@@ -1572,22 +2334,19 @@ async fn classifier_metrics_count_routing_and_answer_calls_once() -> switchyard_
 }
 
 #[tokio::test]
-async fn classifier_fail_open_records_each_failure_stage() -> switchyard_libsy::Result<()> {
+async fn classifier_stops_on_client_errors_and_records_verdict_fallback()
+-> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
-    let (_store, exporter, provider, _, _) = telemetry();
+    let (_, exporter, provider, _, _) = telemetry();
 
     let cases = [
-        ("fo-call", JudgeOutcome::CallFailure, Some("upstream_5xx")),
+        ("fo-call", JudgeOutcome::CallFailure, None),
         (
             "fo-parse",
             JudgeOutcome::Reply("not json at all"),
             Some("parse_error"),
         ),
-        (
-            "fo-stream-decode",
-            JudgeOutcome::StreamDecodeFailure,
-            Some("invalid_response"),
-        ),
+        ("fo-stream-decode", JudgeOutcome::StreamDecodeFailure, None),
         (
             "fo-valid",
             JudgeOutcome::Reply(
@@ -1601,15 +2360,45 @@ async fn classifier_fail_open_records_each_failure_stage() -> switchyard_libsy::
         let client = Arc::new(JudgeClient {
             judge_model: judge_model.into(),
             outcome,
-        }) as Arc<dyn RoutedLlmClient>;
-        run(
-            classifier_router(judge_model, "fo-weak", "fo-strong")?,
-            client,
+        });
+        let result = run_classifier(
+            judge_model,
+            "fo-weak",
+            "fo-strong",
+            client.clone(),
             classifier_request(),
         )
-        .await?;
+        .await;
+        match client.outcome {
+            JudgeOutcome::CallFailure => assert!(result.is_err(), "{judge_model}"),
+            JudgeOutcome::StreamDecodeFailure => assert!(matches!(
+                result,
+                Err(LibsyError::ClientCall {
+                    source: LlmClientError::ResponseTranslation { .. },
+                    ..
+                })
+            )),
+            JudgeOutcome::Reply(_) => assert_eq!(result?.0.as_str(), "fo-strong"),
+        }
 
         let snapshots = flushed_metrics(exporter, provider);
+        let outcome = match client.outcome {
+            JudgeOutcome::CallFailure | JudgeOutcome::StreamDecodeFailure => "error",
+            JudgeOutcome::Reply(_) => "ok",
+        };
+        assert_eq!(
+            u64_counter_value(
+                &snapshots,
+                "switchyard.llm_calls",
+                &[
+                    ("algorithm", "llm_task_classifier"),
+                    ("selected_model", judge_model),
+                    ("outcome", outcome),
+                ],
+            ),
+            Some(1),
+            "logical call accounting for {judge_model}"
+        );
         match expected_reason {
             Some(reason) => assert_eq!(
                 u64_counter_value(
@@ -1627,9 +2416,104 @@ async fn classifier_fail_open_records_each_failure_stage() -> switchyard_libsy::
                     &[("judge_model", judge_model)],
                 ),
                 None,
-                "a valid verdict was counted as a fail-open"
+                "client failures and valid verdicts must not increment switchyard.classifier_fail_open"
             ),
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn classifier_can_fail_open_on_judge_client_errors() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    assert!(TaskClassifierConfig::default().fail_open);
+    for (judge, reason) in [
+        (
+            Arc::new(TimeoutClient) as Arc<dyn RoutedLlmClient>,
+            "timeout",
+        ),
+        (
+            Arc::new(JudgeClient {
+                judge_model: "judge".into(),
+                outcome: JudgeOutcome::CallFailure,
+            }),
+            "upstream_5xx",
+        ),
+        (
+            Arc::new(JudgeClient {
+                judge_model: "judge".into(),
+                outcome: JudgeOutcome::StreamDecodeFailure,
+            }),
+            "invalid_response",
+        ),
+    ] {
+        let algorithm = |fail_open: Option<bool>| -> switchyard_libsy::Result<Arc<dyn Algorithm>> {
+            let mut config = serde_json::json!({"base_threshold": 0.5});
+            if let Some(fail_open) = fail_open {
+                config["fail_open"] = fail_open.into();
+            }
+            Ok(Arc::new(LlmTaskClassifier::new(
+                LlmClassifierConfig::Capability {
+                    config: serde_json::from_value(config).unwrap(),
+                },
+            )?))
+        };
+        let clients = ClientRouter::new(std::collections::HashMap::from([
+            (ModelId::from("judge"), judge),
+            (
+                ModelId::from("capable"),
+                Arc::new(JudgeClient {
+                    judge_model: "judge".into(),
+                    outcome: JudgeOutcome::CallFailure,
+                }) as Arc<dyn RoutedLlmClient>,
+            ),
+        ]));
+        let models = classifier_models("judge", "efficient", "capable");
+        let stopped = switchyard_llm_client::decide(
+            algorithm(Some(false))?,
+            clients.clone(),
+            classifier_request(),
+            models.clone(),
+        )
+        .await;
+        assert!(
+            matches!(stopped, Err(LibsyError::ClientCall { .. })),
+            "{reason}"
+        );
+
+        let outcome = switchyard_llm_client::decide(
+            algorithm(None)?,
+            clients.clone(),
+            classifier_request(),
+            models.clone(),
+        )
+        .await?;
+        assert_eq!(outcome.selected_model_id()?.as_str(), "capable");
+        assert_eq!(
+            outcome.metadata.and_then(|metadata| metadata.evidence),
+            Some(serde_json::json!({"source": "fail_open", "reason_code": reason})),
+        );
+        let (selected, _) = switchyard_llm_client::run(
+            algorithm(Some(true))?,
+            clients,
+            classifier_request(),
+            models.clone(),
+            None,
+        )
+        .await?;
+        assert_eq!(selected.as_str(), "capable");
+
+        let answer_failure = switchyard_llm_client::run(
+            algorithm(None)?,
+            ClientRouter::single(Arc::new(TimeoutClient)),
+            classifier_request(),
+            models,
+            None,
+        )
+        .await;
+        assert!(matches!(answer_failure, Err(LibsyError::ClientCall {
+            target, source: LlmClientError::Timeout { .. },
+        }) if target.as_str() == "capable"));
     }
     Ok(())
 }
@@ -1645,7 +2529,11 @@ async fn in_flight_gauge_reads_a_run_parked_on_an_unanswered_routing_call()
         name: ALGO.to_string(),
         target: MODEL.into(),
     });
-    let stream = algorithm.run_stream(request_with_metadata("obs-session-if", "obs-corr-if"));
+    let stream = algorithm.run_stream(
+        request_with_metadata("obs-session-if", "obs-corr-if"),
+        Arc::new(RuntimeModels::default()),
+        switchyard_libsy::State::default(),
+    );
     tokio::pin!(stream);
     let attributes = [("algorithm", ALGO)];
 
@@ -1669,10 +2557,12 @@ async fn in_flight_gauge_reads_a_run_parked_on_an_unanswered_routing_call()
         "the run counter must not report a run that has not resolved"
     );
 
-    call.respond(Ok(Response {
+    call.respond(std::future::ready(Ok(Response {
         llm_response: LlmResponse::Agg(text_response(Some(MODEL.to_string()), "answer")),
         metadata: None,
-    }))?;
+        upstream_headers: http::HeaderMap::new(),
+    })))
+    .await?;
     while stream.next().await.is_some() {}
 
     let snapshots = flushed_metrics(exporter, provider);
@@ -1687,7 +2577,7 @@ async fn in_flight_gauge_reads_a_run_parked_on_an_unanswered_routing_call()
 #[tokio::test]
 async fn in_flight_gauge_clears_when_a_run_is_abandoned() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
-    let (_, exporter, provider, _, _) = telemetry();
+    let (store, exporter, provider, _, _) = telemetry();
     const ALGO: &str = "obs-abandoned-algo";
     const MODEL: &str = "obs-abandoned-model";
     let algorithm = Arc::new(RoutingCallAlgo {
@@ -1700,7 +2590,11 @@ async fn in_flight_gauge_clears_when_a_run_is_abandoned() -> switchyard_libsy::R
     // disconnected client abandons a run. The run task is aborted mid-await and never
     // reaches the code that follows it, so only a drop can return the count.
     {
-        let stream = algorithm.run_stream(request_with_metadata("obs-session-ab", "obs-corr-ab"));
+        let stream = algorithm.run_stream(
+            request_with_metadata("obs-session-ab", "obs-corr-ab"),
+            Arc::new(RuntimeModels::default()),
+            switchyard_libsy::State::default(),
+        );
         tokio::pin!(stream);
         let Some(Ok(Step::CallModel(_call))) = stream.next().await else {
             return Err(test_error("expected an offloaded routing call"));
@@ -1729,6 +2623,150 @@ async fn in_flight_gauge_clears_when_a_run_is_abandoned() -> switchyard_libsy::R
         Some(0),
         "an abandoned run must not strand the gauge above zero"
     );
+    let call_span = find_span(&store.spans(), "libsy.llm_call", "selected_model", MODEL);
+    assert_eq!(
+        call_span.fields.get("outcome").map(String::as_str),
+        Some("error")
+    );
+    Ok(())
+}
+
+/// Routing keys remain distinct while both routing-time and answer metrics aggregate by provider.
+#[tokio::test]
+async fn target_aliases_preserve_provider_model_metric_labels() -> switchyard_libsy::Result<()> {
+    let _guard = serialize_test().lock().await;
+    let (store, exporter, provider, span_exporter, _) = telemetry();
+    struct MappedClient {
+        model: ModelId,
+    }
+    #[async_trait]
+    impl RoutedLlmClient for MappedClient {
+        fn provider_model<'a>(&'a self, _: &'a ModelId) -> &'a ModelId {
+            &self.model
+        }
+        async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+            UsageClient {
+                usage: Usage::default(),
+            }
+            .call(request)
+            .await
+        }
+    }
+    for routing_time in [false, true] {
+        let name = if routing_time {
+            "mapped-routing"
+        } else {
+            "mapped-answer"
+        };
+        let provider_model = ModelId::from(format!("provider/{name}"));
+        let client = Arc::new(MappedClient {
+            model: provider_model.clone(),
+        });
+        let models = Arc::new(
+            RuntimeModels::default().with_provider_models(
+                ["efficient", "capable"]
+                    .into_iter()
+                    .map(|target| (ModelId::from(target), provider_model.clone()))
+                    .chain([("fallback".into(), "provider/fallback".into())])
+                    .collect(),
+            ),
+        );
+        for target in ["efficient", "capable"] {
+            let algorithm = if routing_time {
+                Arc::new(RoutingCallAlgo {
+                    name: name.into(),
+                    target: target.into(),
+                }) as Arc<dyn Algorithm>
+            } else {
+                Arc::new(SingleCallAlgo {
+                    name: name.into(),
+                    target_set: vec![target.into(), "fallback".into(), "provider/direct".into()],
+                    metadata: None,
+                })
+            };
+            let (selected, _) = switchyard_llm_client::run(
+                algorithm,
+                ClientRouter::single(client.clone()),
+                Request {
+                    llm_request: text_request(None, "hello"),
+                    ..Request::default()
+                },
+                models.clone(),
+                None,
+            )
+            .await?;
+            assert_eq!(selected, target);
+            let spans = store
+                .spans()
+                .into_iter()
+                .rev()
+                .filter(|span| span.fields.get("algorithm").map(String::as_str) == Some(name))
+                .collect::<Vec<_>>();
+            let span = find_span(&spans, "libsy.client_call", "selected_target", target);
+            assert_eq!(span.fields["selected_model"], provider_model.as_str());
+            assert_eq!(span.fields["gen_ai.request.model"], provider_model.as_str());
+            assert_eq!(span.fields["otel.name"], format!("chat {provider_model}"));
+            let run_span = find_span(&spans, "libsy.run", "algorithm", name);
+            let exported = span_exporter.get_finished_spans().expect("exported spans");
+            let exported_run = exported
+                .iter()
+                .find(|span| {
+                    span.name == "libsy.run"
+                        && otel_attribute(span, "outcome_id")
+                            .is_some_and(|id| id.as_str() == run_span.fields["outcome_id"])
+                })
+                .expect("outcome span exported");
+            let mut expected_models = vec![provider_model.to_string().into()];
+            if !routing_time {
+                expected_models.extend(["provider/fallback".into(), "provider/direct".into()]);
+            }
+            assert_eq!(
+                otel_attribute(exported_run, "selected_model_ids"),
+                Some(&OtelValue::Array(OtelArray::String(expected_models)))
+            );
+        }
+        let exported = find_otel_span(
+            span_exporter,
+            &format!("chat {provider_model}"),
+            &provider_model,
+        );
+        assert_eq!(
+            otel_attribute(&exported, "selected_model"),
+            Some(&OtelValue::String(provider_model.to_string().into()))
+        );
+        let snapshots = flushed_metrics(exporter, provider);
+        for metric in ["switchyard.decisions", "switchyard.llm_calls"] {
+            assert_eq!(
+                u64_counter_value(
+                    &snapshots,
+                    metric,
+                    &[
+                        ("algorithm", name),
+                        ("selected_model", provider_model.as_str())
+                    ]
+                ),
+                Some(2)
+            );
+            for target in ["efficient", "capable"] {
+                assert_eq!(
+                    u64_counter_value(
+                        &snapshots,
+                        metric,
+                        &[("algorithm", name), ("selected_model", target)]
+                    ),
+                    None
+                );
+            }
+        }
+        assert_eq!(
+            u64_counter_value(
+                &snapshots,
+                "switchyard.requests",
+                &[("model", provider_model.as_str())]
+            ),
+            Some(2)
+        );
+    }
     Ok(())
 }
 
@@ -1780,6 +2818,10 @@ async fn client_call_span_records_provider_reported_cost() -> switchyard_libsy::
                 extra_headers: BTreeMap::new(),
                 extra_body: BTreeMap::new(),
                 max_retries: 0,
+                omit_body_fields: std::collections::BTreeSet::new(),
+                reasoning_effort: None,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
             }),
             None,
         )])

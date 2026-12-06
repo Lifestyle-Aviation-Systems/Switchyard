@@ -28,12 +28,14 @@ pub enum TranslationError {
     #[error("lossy conversion rejected: {0}")]
     LossyConversion(String),
 
-    #[error("unknown field rejected at {path}")]
-    UnknownField { path: String },
-
     #[error("invalid value at {path}: {message}")]
     InvalidValue { path: String, message: String },
 
+    /// The response body reports a failed generation, such as OpenAI Responses
+    /// `status: "failed"`. `error` contains the provider's error object or a
+    /// message explaining that the provider supplied no error details.
+    #[error("upstream reported a failed response: {error}")]
+    UpstreamFailure { error: serde_json::Value },
     #[error("{0}")]
     Other(String),
 }
@@ -46,8 +48,8 @@ impl TranslationError {
             Self::InvalidType { .. } => "InvalidType",
             Self::UnsupportedTranslation { .. } => "UnsupportedTranslation",
             Self::LossyConversion(_) => "LossyConversion",
-            Self::UnknownField { .. } => "UnknownField",
             Self::InvalidValue { .. } => "InvalidValue",
+            Self::UpstreamFailure { .. } => "UpstreamFailure",
             Self::Other(_) => "Other",
         }
     }

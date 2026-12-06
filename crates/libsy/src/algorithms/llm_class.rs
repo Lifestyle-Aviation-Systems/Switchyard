@@ -3,18 +3,22 @@
 
 //! Judge-backed capability, escalation, and custom-policy routing.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, Message, ModelId, Role};
+use switchyard_protocol::{Category, ContentBlock, Message, Role};
+
+mod decision;
+pub use decision::{DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig};
+use decision::{DecisionClassifier, DirectClassifier};
 
 use super::escalation;
-use super::fall_through::{DefaultTarget, FallThrough};
+use super::fall_through::FallThrough;
 use super::util::DEFAULT_JUDGE_MAX_OUTPUT_TOKENS;
-use super::util::affinity::{AffinityRouter, ClassifyTrigger};
+use super::util::affinity::{AffinityRouter, ClassifyTrigger, is_user_turn};
 use super::util::classifier_contract::{
     ClassifierContract, ClassifierContractConfig, ClassifierResponseFormat,
 };
@@ -24,7 +28,7 @@ use super::util::llm_judge::{
     SerdeDecoder, StructuredJudge,
 };
 use super::util::target_selector::TargetSelectorPolicy;
-use crate::core::algorithm::{self, Algorithm, Driver};
+use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
@@ -73,10 +77,15 @@ impl TaskClassifierVerdict {
     }
 
     /// Returns the number of threshold steps assigned to this capability boundary.
-    fn boundary_steps(&self) -> Option<u8> {
+    ///
+    /// `unmatched_steps` comes from the route configuration: a request that matches no
+    /// capability rule has no evidence behind its solve probability, so operators can
+    /// require more confidence for it than for an uncertain verdict.
+    fn boundary_steps(&self, unmatched_steps: u8) -> Option<u8> {
         match self.capability_boundary.as_str() {
             "supported" => Some(0),
-            "uncertain" | "unmatched" => Some(1),
+            "uncertain" => Some(1),
+            "unmatched" => Some(unmatched_steps),
             "unsupported" => Some(2),
             _ => None,
         }
@@ -86,17 +95,17 @@ impl TaskClassifierVerdict {
 /// Keeps the opening task and the last `recent_turn_window` turns after it. A
 /// window of `0` keeps the task alone.
 ///
-/// Inbound decoders normalize client system and developer content into
-/// `LlmRequest::instructions`, so it never reaches this list.
+/// Inline system and developer messages are kept, in their original order,
+/// ahead of the task.
 ///
 /// Selects by reference and clones only what survives — a coding-agent
 /// conversation carries every tool result, so cloning it whole to keep a window
 /// would copy the transcript on each judged turn.
-fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<Message> {
+fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<&Message> {
     let is_instruction = |message: &Message| matches!(message.role, Role::System | Role::Developer);
     let mut kept: Vec<&Message> = messages.iter().filter(|m| is_instruction(m)).collect();
-    let Some(task) = messages.iter().position(|m| m.role == Role::User) else {
-        return kept.into_iter().cloned().collect();
+    let Some(task) = messages.iter().position(is_user_turn) else {
+        return kept;
     };
     kept.push(&messages[task]);
 
@@ -105,7 +114,7 @@ fn trim_messages(messages: &[Message], recent_turn_window: usize) -> Vec<Message
         .filter(|m| !is_instruction(m))
         .collect();
     kept.extend(&tail[window_start(&tail, recent_turn_window)..]);
-    kept.into_iter().cloned().collect()
+    kept
 }
 
 /// The first index of the trailing window.
@@ -148,31 +157,118 @@ fn window_start(tail: &[&Message], recent_turn_window: usize) -> usize {
     counted
 }
 
-/// Keeps the opening task and the latest user follow-up when they differ.
-fn task_messages(messages: &[Message]) -> Vec<Message> {
-    let mut user_messages = messages.iter().filter(|message| message.role == Role::User);
+// Tool results can carry the user role, but are not task instructions.
+fn is_task_content(block: &ContentBlock) -> bool {
+    !matches!(
+        block,
+        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_) | ContentBlock::Reasoning { .. }
+    )
+}
+
+/// Keeps references to the opening task and latest user follow-up when they differ.
+fn task_messages(messages: &[Message]) -> Vec<&Message> {
+    let mut user_messages = messages
+        .iter()
+        .filter(|message| is_user_turn(message) && message.content.iter().any(is_task_content));
     let Some(opening_task) = user_messages.next() else {
         return Vec::new();
     };
-    match user_messages.next_back() {
-        Some(latest_follow_up) => vec![opening_task.clone(), latest_follow_up.clone()],
-        None => vec![opening_task.clone()],
-    }
+    [Some(opening_task), user_messages.next_back()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn latest_task_message(messages: &[Message]) -> Option<&Message> {
+    messages
+        .iter()
+        .rfind(|message| is_user_turn(message) && message.content.iter().any(is_task_content))
 }
 
 /// Selects the task messages shown to capability and custom-schema classifiers.
 struct TaskInput {
     recent_turn_window: Option<usize>,
+    judge_max_images: Option<usize>,
+    omit_inline_instructions: bool,
 }
 
-impl ClassifierInput for TaskInput {
-    fn build_messages(&self, _state: &State, request: &Request) -> Vec<Message> {
-        // The default preserves the whole-task anchor and latest user update. A
-        // configured window widens that to the surrounding conversation.
+impl TaskInput {
+    fn selected_messages<'a>(&self, request: &'a Request) -> Vec<&'a Message> {
         let mut messages = match self.recent_turn_window {
             Some(window) => trim_messages(&request.llm_request.messages, window),
             None => task_messages(&request.llm_request.messages),
         };
+        if self.omit_inline_instructions {
+            messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
+        }
+        messages
+    }
+
+    fn includes(&self, block: &ContentBlock) -> bool {
+        match block {
+            ContentBlock::Reasoning { .. } => false,
+            ContentBlock::Text { text } if text.is_empty() => false,
+            _ => self.recent_turn_window.is_some() || is_task_content(block),
+        }
+    }
+
+    /// Selects conversation content without adding judge instructions.
+    fn messages(&self, request: &Request) -> Vec<Message> {
+        let latest = latest_task_message(&request.llm_request.messages);
+        self.selected_messages(request)
+            .into_iter()
+            .filter_map(|message| {
+                let content: Vec<_> = message
+                    .content
+                    .iter()
+                    .filter(|block| self.includes(block))
+                    .map(|block| {
+                        if self.judge_max_images == Some(0)
+                            && latest.is_some_and(|latest| std::ptr::eq(latest, message))
+                            && matches!(block, ContentBlock::Image { .. })
+                        {
+                            ContentBlock::Text {
+                                text: "[image omitted]".into(),
+                            }
+                        } else {
+                            block.clone()
+                        }
+                    })
+                    .collect();
+                (!content.is_empty()).then_some(Message {
+                    role: message.role,
+                    content,
+                    phase: message.phase.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl ClassifierInput for TaskInput {
+    fn validate_request(&self, request: &Request) -> Result<()> {
+        if let Some(limit) = self.judge_max_images.filter(|limit| *limit > 0) {
+            let latest = latest_task_message(&request.llm_request.messages);
+            let count = self
+                .selected_messages(request)
+                .into_iter()
+                .filter(|message| latest.is_some_and(|latest| std::ptr::eq(latest, *message)))
+                .flat_map(|message| &message.content)
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
+            if count > limit {
+                return Err(LibsyError::InvalidRequest {
+                    message: format!(
+                        "latest user instruction message contains {count} images, exceeding judge_max_images = {limit}; sample images before routing"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn build_messages(&self, _state: &State, request: &Request) -> Vec<Message> {
+        let mut messages = self.messages(request);
         // Only the windowed path carries assistant turns and tool traffic for the judge
         // to be distracted by. The default path is user task messages only — the anchor
         // and the latest follow-up — so there is nothing there to outrank.
@@ -186,88 +282,158 @@ impl ClassifierInput for TaskInput {
     }
 }
 
-type CapabilityJudge = StructuredJudge<TaskInput, SerdeDecoder<TaskClassifierVerdict>>;
-
 struct TaskClassifierPolicy {
-    efficient_target: ModelId,
-    capable_target: ModelId,
     base_threshold: f64,
     threshold_step: f64,
+    unmatched_steps: u8,
 }
 
 impl TaskClassifierPolicy {
-    fn new(
-        efficient_target: impl Into<ModelId>,
-        capable_target: impl Into<ModelId>,
-        config: &TaskClassifierConfig,
-    ) -> Self {
+    fn new(config: &LlmCapabilityConfig) -> Self {
         Self {
-            efficient_target: efficient_target.into(),
-            capable_target: capable_target.into(),
             base_threshold: config.base_threshold,
             threshold_step: config.threshold_step,
+            unmatched_steps: config.unmatched_steps,
         }
     }
 
     /// Returns the required solve probability for one validated verdict.
     fn threshold(&self, verdict: &TaskClassifierVerdict) -> Option<f64> {
-        Some(self.base_threshold + f64::from(verdict.boundary_steps()?) * self.threshold_step)
+        let steps = verdict.boundary_steps(self.unmatched_steps)?;
+        Some(self.base_threshold + f64::from(steps) * self.threshold_step)
     }
 }
 
 impl JudgePolicy for TaskClassifierPolicy {
     type Verdict = TaskClassifierVerdict;
 
-    fn to_classification(&self, verdict: Option<&Self::Verdict>) -> Classification {
+    fn to_classification(
+        &self,
+        verdict: Option<&Self::Verdict>,
+        driver: &Driver,
+    ) -> Result<Classification> {
         // Judge output is untrusted. An absent, invalid, or inconsistent verdict is
         // ambiguous so the surrounding router applies its configured fallback.
         let Some(verdict) = verdict.filter(|verdict| verdict.is_valid()) else {
-            return Classification::Ambiguous(vec![]);
+            return Ok(Classification::Ambiguous(vec![]));
         };
         // A usable verdict below the capability threshold is still a decision: the judge
         // does not trust the efficient tier with this task.
         let Some(threshold) = self.threshold(verdict) else {
-            return Classification::Ambiguous(vec![]);
+            return Ok(Classification::Ambiguous(vec![]));
         };
-        let target = if verdict.p_solve >= threshold
+        let category = if verdict.p_solve >= threshold
             || (threshold - verdict.p_solve).abs() <= f64::EPSILON
         {
-            &self.efficient_target
+            Category::Efficient
         } else {
-            &self.capable_target
+            Category::Capable
         };
-        Classification::Scores(vec![Score {
-            target: target.clone(),
+        // The chosen category may have no models configured. That is ambiguous, not an
+        // error, so the surrounding router applies its configured fallback.
+        let Some(target) = driver.models_for(&category).first().cloned() else {
+            return Ok(Classification::Ambiguous(vec![]));
+        };
+        Ok(Classification::Scores(vec![Score {
+            target,
             confidence: 1.0,
-        }])
+            category: Some(category),
+            target_locked: false,
+        }]))
     }
 }
 
+/// Maps valid verdicts to scores, invalid verdicts to a reason, and leaves absent verdicts alone.
+fn capability_evidence(
+    policy: &TaskClassifierPolicy,
+    verdict: Option<&TaskClassifierVerdict>,
+) -> Option<Value> {
+    let verdict = verdict?;
+    let Some(threshold) = verdict
+        .is_valid()
+        .then(|| policy.threshold(verdict))
+        .flatten()
+    else {
+        return Some(serde_json::json!({
+            "source": "fail_open",
+            "reason_code": "invalid_verdict",
+        }));
+    };
+    Some(serde_json::json!({
+        "source": "llm-classifier",
+        "score": verdict.p_solve,
+        "threshold": threshold,
+    }))
+}
+
+/// Settings shared by capability judges and their surrounding route.
 #[derive(Clone, Debug)]
-/// Settings that control capability classifier prompting and routing.
 pub struct TaskClassifierConfig {
-    /// Lowest solve probability that routes a supported task to the efficient target.
-    pub base_threshold: f64,
-    /// Amount added per capability-boundary step.
-    ///
-    /// Supported verdicts use `base_threshold`, uncertain and unmatched verdicts use one
-    /// step, and unsupported verdicts use two steps.
-    pub threshold_step: f64,
+    /// The judge's prediction contract and routing policy.
+    pub judge: CapabilityJudgeConfig,
+    /// Routes to the capable tier on judge client failures and deadlines. Defaults to true.
+    pub fail_open: bool,
     /// How often the classifier re-decides this session's target.
     pub classify_trigger: ClassifyTrigger,
     /// Uses the first user message as the SessionKey for sticky routing when session metadata is unavailable.
     pub message_hash_fallback: bool,
-    /// Trailing conversation turns the judge sees on top of the client
-    /// instructions and the opening task.
-    ///
-    /// `None` (the default) judges the opening task and latest user follow-up.
-    /// `Some(n)` widens that to the client instructions, the opening task, and
-    /// the last `n` turns after it.
+    /// `None` judges the opening task and latest user follow-up. `Some(n)` also
+    /// includes the surrounding conversation using the last `n` turns.
     pub recent_turn_window: Option<usize>,
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
+    pub judge_max_images: Option<usize>,
+}
+
+/// Selects how a capability judge obtains and interprets its prediction.
+#[derive(Clone, Debug)]
+pub enum CapabilityJudgeConfig {
+    /// A structured LLM verdict with a solve probability and capability boundary.
+    Llm(LlmCapabilityConfig),
+    /// A Choice score for the capable candidate succeeding where the efficient one fails.
+    Decision(DecisionJudgeConfig),
+}
+
+impl Default for CapabilityJudgeConfig {
+    fn default() -> Self {
+        Self::Llm(LlmCapabilityConfig::default())
+    }
+}
+
+/// Prompt, output, and solve-probability settings for an LLM capability judge.
+#[derive(Clone, Debug)]
+pub struct LlmCapabilityConfig {
+    /// Lowest solve probability that routes a supported task to the efficient target.
+    pub base_threshold: f64,
+    /// Amount added per capability-boundary step: zero for supported, one for
+    /// uncertain, `unmatched_steps` for unmatched, and two for unsupported.
+    pub threshold_step: f64,
+    /// Threshold steps applied to an unmatched verdict (no capability rule applies).
+    ///
+    /// Defaults to 1, the same as an uncertain verdict. 2 treats it like unsupported.
+    pub unmatched_steps: u8,
     /// Prompt and verdict contract settings for the classifier judge.
     pub contract: ClassifierContractConfig,
     /// Maximum completion tokens available to the classifier verdict.
     pub max_output_tokens: u64,
+    /// Whole-consultation bound on the judge call, in milliseconds. Covers the model
+    /// call and the response drain; on expiry the judge is treated as unavailable and
+    /// follows the route's `fail_open` setting. `None` is unbounded.
+    pub judge_deadline_ms: Option<u64>,
+}
+
+impl Default for LlmCapabilityConfig {
+    fn default() -> Self {
+        Self {
+            base_threshold: 0.0,
+            threshold_step: 0.0,
+            unmatched_steps: DEFAULT_UNMATCHED_STEPS,
+            contract: ClassifierContractConfig::default(),
+            max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
+            judge_deadline_ms: None,
+        }
+    }
 }
 
 /// Flat serialized shape that maps prompt settings into the runtime contract.
@@ -275,8 +441,12 @@ pub struct TaskClassifierConfig {
 #[serde(deny_unknown_fields)]
 struct TaskClassifierConfigWire {
     base_threshold: f64,
+    #[serde(default = "default_fail_open")]
+    fail_open: bool,
     #[serde(default)]
     threshold_step: f64,
+    #[serde(default = "default_unmatched_steps")]
+    unmatched_steps: u8,
     #[serde(default)]
     classify_trigger: ClassifyTrigger,
     #[serde(default)]
@@ -284,11 +454,15 @@ struct TaskClassifierConfigWire {
     #[serde(default)]
     recent_turn_window: Option<usize>,
     #[serde(default)]
+    judge_max_images: Option<usize>,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     response_format_type: ClassifierResponseFormat,
     #[serde(default = "default_judge_max_output_tokens")]
     max_output_tokens: u64,
+    #[serde(default)]
+    judge_deadline_ms: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for TaskClassifierConfig {
@@ -303,15 +477,32 @@ impl<'de> Deserialize<'de> for TaskClassifierConfig {
         }
         contract = contract.with_response_format_type(wire.response_format_type);
         Ok(Self {
-            base_threshold: wire.base_threshold,
-            threshold_step: wire.threshold_step,
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                base_threshold: wire.base_threshold,
+                threshold_step: wire.threshold_step,
+                unmatched_steps: wire.unmatched_steps,
+                contract,
+                max_output_tokens: wire.max_output_tokens,
+                judge_deadline_ms: wire.judge_deadline_ms,
+            }),
+            fail_open: wire.fail_open,
             classify_trigger: wire.classify_trigger,
             message_hash_fallback: wire.message_hash_fallback,
             recent_turn_window: wire.recent_turn_window,
-            contract,
-            max_output_tokens: wire.max_output_tokens,
+            judge_max_images: wire.judge_max_images,
         })
     }
+}
+
+const fn default_fail_open() -> bool {
+    true
+}
+
+/// Unmatched verdicts share the uncertain step unless the route says otherwise.
+pub const DEFAULT_UNMATCHED_STEPS: u8 = 1;
+
+const fn default_unmatched_steps() -> u8 {
+    DEFAULT_UNMATCHED_STEPS
 }
 
 const fn default_judge_max_output_tokens() -> u64 {
@@ -321,19 +512,17 @@ const fn default_judge_max_output_tokens() -> u64 {
 impl Default for TaskClassifierConfig {
     fn default() -> Self {
         Self {
-            base_threshold: 0.0,
-            threshold_step: 0.0,
+            judge: CapabilityJudgeConfig::default(),
+            fail_open: default_fail_open(),
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
-            contract: ClassifierContractConfig::default(),
-            max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
+            judge_max_images: None,
         }
     }
 }
 
-impl TaskClassifierConfig {
-    /// Validates routing thresholds before the classifier is constructed.
+impl LlmCapabilityConfig {
     fn validate(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.base_threshold) {
             return Err(LibsyError::AlgorithmError {
@@ -351,6 +540,14 @@ impl TaskClassifierConfig {
                 ),
             });
         }
+        if self.unmatched_steps > 2 {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "unmatched_steps must be 0, 1, or 2, got {}",
+                    self.unmatched_steps
+                ),
+            });
+        }
         let unsupported_threshold = self.base_threshold + 2.0 * self.threshold_step;
         if unsupported_threshold > 1.0 && unsupported_threshold - 1.0 > f64::EPSILON {
             return Err(LibsyError::AlgorithmError {
@@ -364,10 +561,22 @@ impl TaskClassifierConfig {
                 message: "max_output_tokens must be at least 1".to_string(),
             });
         }
-        if self.message_hash_fallback && self.classify_trigger != ClassifyTrigger::NewSession {
+        Ok(())
+    }
+}
+
+impl TaskClassifierConfig {
+    fn validate(&self) -> Result<()> {
+        match &self.judge {
+            CapabilityJudgeConfig::Llm(config) => config.validate()?,
+            CapabilityJudgeConfig::Decision(config) => config.validate()?,
+        }
+        // Only `every_request` is rejected: it retains no target, so a fallback identity has nothing to key on. Both retaining triggers can key the retained target on a message hash when the caller sends no session id.
+        if self.message_hash_fallback && self.classify_trigger == ClassifyTrigger::EveryRequest {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires classify_trigger = new_session"
-                    .to_string(),
+                message:
+                    "message_hash_fallback requires classify_trigger = new_session or user_turn"
+                        .to_string(),
             });
         }
         Ok(())
@@ -377,7 +586,7 @@ impl TaskClassifierConfig {
 /// Policy that maps a custom classifier verdict to a routing target.
 #[derive(Clone, Debug)]
 pub enum CustomClassifierPolicy {
-    /// Resolves a JSON Pointer and treats its string value as a configured target label.
+    /// Resolves a JSON Pointer and treats its string value as a model category.
     TargetSelector {
         /// JSON Pointer evaluated against each schema-validated verdict.
         selector: String,
@@ -385,7 +594,7 @@ pub enum CustomClassifierPolicy {
 }
 
 impl CustomClassifierPolicy {
-    /// Creates a policy that selects a target label through a JSON Pointer.
+    /// Creates a policy that selects a model category through a JSON Pointer.
     pub fn target_selector(selector: impl Into<String>) -> Self {
         Self::TargetSelector {
             selector: selector.into(),
@@ -408,8 +617,14 @@ pub struct CustomClassifierConfig {
     pub message_hash_fallback: bool,
     /// Trailing conversation turns shown to the classifier judge.
     pub recent_turn_window: Option<usize>,
+    /// Maximum images attached to the latest user instruction message; excess causes an error.
+    /// `None` is unlimited; `Some(0)` omits those images from the judge input.
+    /// Earlier messages, tool results, and the answer request are unchanged.
+    pub judge_max_images: Option<usize>,
     /// Maximum completion tokens available to the classifier verdict.
     pub max_output_tokens: u64,
+    /// Whole-consultation bound on the judge call, in milliseconds. `None` is unbounded.
+    pub judge_deadline_ms: Option<u64>,
 }
 
 impl CustomClassifierConfig {
@@ -426,7 +641,9 @@ impl CustomClassifierConfig {
             classify_trigger: ClassifyTrigger::default(),
             message_hash_fallback: false,
             recent_turn_window: None,
+            judge_max_images: None,
             max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
+            judge_deadline_ms: None,
         }
     }
 
@@ -436,10 +653,12 @@ impl CustomClassifierConfig {
                 message: "max_output_tokens must be at least 1".to_string(),
             });
         }
-        if self.message_hash_fallback && self.classify_trigger != ClassifyTrigger::NewSession {
+        // Only `every_request` is rejected: it retains no target, so a fallback identity has nothing to key on. Both retaining triggers can key the retained target on a message hash when the caller sends no session id.
+        if self.message_hash_fallback && self.classify_trigger == ClassifyTrigger::EveryRequest {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires classify_trigger = new_session"
-                    .to_string(),
+                message:
+                    "message_hash_fallback requires classify_trigger = new_session or user_turn"
+                        .to_string(),
             });
         }
         Ok(())
@@ -453,16 +672,15 @@ enum CustomPolicyRuntime {
 impl JudgePolicy for CustomPolicyRuntime {
     type Verdict = Value;
 
-    fn to_classification(&self, verdict: Option<&Self::Verdict>) -> Classification {
+    fn to_classification(
+        &self,
+        verdict: Option<&Self::Verdict>,
+        driver: &Driver,
+    ) -> Result<Classification> {
         match self {
-            Self::TargetSelector(policy) => policy.to_classification(verdict),
+            Self::TargetSelector(policy) => policy.to_classification(verdict, driver),
         }
     }
-}
-
-struct TaskClassifier {
-    classifier: JudgeClassifier<CapabilityJudge, TaskClassifierPolicy>,
-    capable_target: ModelId,
 }
 
 /// Builds the affinity router a trigger calls for, if any.
@@ -483,17 +701,43 @@ fn affinity_router(
     Some(Arc::new(router))
 }
 
-/// Routes requests through a capability, escalation, or custom classifier mode.
+/// Routes requests through a capability, escalation, custom, or direct classifier mode.
 pub struct LlmTaskClassifier {
-    route: FallThrough<State>,
+    route: FallThrough,
     /// Classifier used when this router is embedded in another cascade.
-    inner: Arc<dyn Classifier<State>>,
+    inner: Arc<dyn Classifier>,
 }
 
 struct ClassifierRouteConfig {
-    default_target: ModelId,
+    default_target: Category,
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
+}
+
+/// Terminal classifier for a cascade whose classifiers may all abstain.
+/// Closes a cascade with the first runtime model in `category`.
+pub struct DefaultCategoryClassifier(pub Category);
+
+#[async_trait]
+impl Classifier for DefaultCategoryClassifier {
+    async fn score(
+        &self,
+        _state: &mut State,
+        _request: &mut Request,
+        driver: &Driver,
+    ) -> Result<(Classification, Option<Response>)> {
+        let target = driver.first_model_for(&self.0)?;
+        driver.set_evidence_if_empty(serde_json::json!({"source": "fall_open"}));
+        Ok((
+            Classification::Scores(vec![Score {
+                target: target.clone(),
+                confidence: 0.0,
+                category: Some(self.0.clone()),
+                target_locked: false,
+            }]),
+            None,
+        ))
+    }
 }
 
 /// Complete construction settings for one LLM classifier mode.
@@ -502,40 +746,33 @@ struct ClassifierRouteConfig {
 pub enum LlmClassifierConfig {
     /// Routes between efficient and capable targets from a task-level verdict.
     Capability {
-        /// Target that produces classifier verdicts.
-        judge_target: ModelId,
-        /// Target used when the efficient tier can handle the task.
-        efficient_target: ModelId,
-        /// Target used when the task needs the capable tier.
-        capable_target: ModelId,
         /// Capability classifier settings.
         config: TaskClassifierConfig,
     },
     /// Judges efficient responses and escalates after a confirmed streak.
     Escalation {
-        /// Target that produces escalation verdicts.
-        judge_target: ModelId,
-        /// Target called before each escalation decision.
-        efficient_target: ModelId,
-        /// Target used after escalation is confirmed.
-        capable_target: ModelId,
         /// Prompt and verdict contract settings for the escalation judge.
         contract: ClassifierContractConfig,
         /// Escalation policy settings.
         config: EscalationJudgeConfig,
         /// Maximum completion tokens available to the escalation verdict.
         max_output_tokens: u64,
+        /// Whole-consultation bound on the escalation judge call, in milliseconds.
+        judge_deadline_ms: Option<u64>,
     },
-    /// Routes among named targets using a user-supplied schema and policy.
+    /// Routes among model categories using a user-supplied schema and policy.
     Custom {
-        /// Target that produces classifier verdicts.
-        judge_target: ModelId,
-        /// User-facing labels paired with their resolved routing targets.
-        targets: Vec<(String, ModelId)>,
-        /// Label selected when the judge does not produce a usable verdict.
-        default_target: String,
+        /// Category selected when the judge does not produce a usable verdict.
+        default_target: Category,
         /// Custom classifier settings.
         config: CustomClassifierConfig,
+    },
+    /// Routes to the model category a decision service selects.
+    Direct {
+        /// Category used when the decision call fails or returns an invalid choice.
+        default_target: Category,
+        /// Direct selection settings.
+        config: DirectClassifierConfig,
     },
 }
 
@@ -548,183 +785,145 @@ impl LlmTaskClassifier {
     /// settings are invalid.
     pub fn new(config: LlmClassifierConfig) -> Result<Self> {
         match config {
-            LlmClassifierConfig::Capability {
-                judge_target,
-                efficient_target,
-                capable_target,
-                config,
-            } => Self::build_capability(judge_target, efficient_target, capable_target, config),
+            LlmClassifierConfig::Capability { config } => Self::build_capability(config, false),
             LlmClassifierConfig::Escalation {
-                judge_target,
-                efficient_target,
-                capable_target,
                 contract,
                 config,
                 max_output_tokens,
-            } => Self::build_escalation(
-                judge_target,
-                efficient_target,
-                capable_target,
-                contract,
-                config,
-                max_output_tokens,
-            ),
+                judge_deadline_ms,
+            } => Self::build_escalation(contract, config, max_output_tokens, judge_deadline_ms),
             LlmClassifierConfig::Custom {
-                judge_target,
-                targets,
                 default_target,
                 config,
-            } => Self::build_custom(judge_target, targets, default_target, config),
+            } => Self::build_custom(default_target, config),
+            LlmClassifierConfig::Direct {
+                default_target,
+                config,
+            } => Self::build_direct(default_target, config),
         }
     }
 
-    fn build_capability(
-        judge_target: ModelId,
-        efficient_target: ModelId,
-        capable_target: ModelId,
+    pub(super) fn build_capability(
         config: TaskClassifierConfig,
+        omit_inline_decision_instructions: bool,
     ) -> Result<Self> {
         config.validate()?;
-        let contract = Self::load_capability_contract(&config.contract)?;
-        let targets = vec![efficient_target.clone(), capable_target.clone()];
         let classify_trigger = config.classify_trigger;
         let message_hash_fallback = config.message_hash_fallback;
-        let classifier = Arc::new(TaskClassifier {
-            classifier: JudgeClassifier::new(
-                StructuredJudge::new(
-                    TaskInput {
-                        recent_turn_window: config.recent_turn_window,
-                    },
-                    contract,
-                    SerdeDecoder::new(),
-                    JudgeRuntimeConfig::new(config.max_output_tokens)?,
-                ),
-                judge_target.clone(),
-                TaskClassifierPolicy::new(
-                    efficient_target.clone(),
-                    capable_target.clone(),
-                    &config,
-                ),
+        let input = TaskInput {
+            recent_turn_window: config.recent_turn_window,
+            judge_max_images: config.judge_max_images,
+            omit_inline_instructions: false,
+        };
+        let classifier: Arc<dyn Classifier> = match config.judge {
+            CapabilityJudgeConfig::Llm(judge) => Arc::new(
+                JudgeClassifier::new(
+                    StructuredJudge::new(
+                        input,
+                        Self::load_capability_contract(&judge.contract)?,
+                        SerdeDecoder::new(),
+                        JudgeRuntimeConfig::new(judge.max_output_tokens)?
+                            .with_deadline_ms(judge.judge_deadline_ms)?,
+                    ),
+                    TaskClassifierPolicy::new(&judge),
+                )
+                .with_error_recovery(config.fail_open)
+                .with_evidence(capability_evidence),
             ),
-            capable_target: capable_target.clone(),
-        });
-        let inner: Arc<dyn Classifier<State>> = classifier.clone();
+            CapabilityJudgeConfig::Decision(judge) => Arc::new(DecisionClassifier::new(
+                judge,
+                input,
+                config.fail_open,
+                omit_inline_decision_instructions,
+            )?),
+        };
         Self::from_classifier(
-            targets,
-            inner,
+            classifier,
             ClassifierRouteConfig {
-                default_target: classifier.capable_target.clone(),
+                default_target: Category::Capable,
                 classify_trigger,
                 message_hash_fallback,
             },
         )
     }
 
-    fn build_custom(
-        judge_target: ModelId,
-        targets: Vec<(String, ModelId)>,
-        default_target: String,
-        config: CustomClassifierConfig,
-    ) -> Result<Self> {
-        config.validate()?;
-        if targets.len() < 2 {
-            return Err(LibsyError::AlgorithmError {
-                message: "custom classifier requires at least two targets".to_string(),
-            });
-        }
-
-        let mut labels = BTreeSet::new();
-        let mut resolved_names = BTreeSet::new();
-        let mut target_map = BTreeMap::new();
-        let mut resolved_targets = Vec::with_capacity(targets.len());
-        for (label, target) in targets {
-            if label.trim().is_empty() || label.trim() != label {
-                return Err(LibsyError::AlgorithmError {
-                    message: "custom classifier target labels must be non-empty and have no surrounding whitespace"
-                        .to_string(),
-                });
-            }
-            if !labels.insert(label.clone()) {
-                return Err(LibsyError::AlgorithmError {
-                    message: format!("custom classifier target label {label:?} is duplicated"),
-                });
-            }
-            if !resolved_names.insert(target.clone()) {
-                return Err(LibsyError::AlgorithmError {
-                    message: format!("custom classifier resolved target {target:?} is duplicated"),
-                });
-            }
-            target_map.insert(label, target.clone());
-            resolved_targets.push(target);
-        }
-        let default_name =
-            target_map
-                .get(&default_target)
-                .cloned()
-                .ok_or_else(|| LibsyError::AlgorithmError {
-                    message: format!(
-                        "default_target {default_target:?} must be one of the configured targets"
-                    ),
-                })?;
-
-        let CustomClassifierConfig {
-            prompt,
-            response_schema,
-            policy,
-            classify_trigger,
-            message_hash_fallback,
-            recent_turn_window,
-            max_output_tokens,
-        } = config;
-        let contract = ClassifierContract::from_inner_schema(&prompt, response_schema)?;
-        let policy = match policy {
-            CustomClassifierPolicy::TargetSelector { selector } => {
-                CustomPolicyRuntime::TargetSelector(TargetSelectorPolicy::new(
-                    selector, target_map,
-                )?)
-            }
-        };
-        let classifier: Arc<dyn Classifier<State>> = Arc::new(JudgeClassifier::new(
-            StructuredJudge::new(
-                TaskInput { recent_turn_window },
-                contract,
-                JsonSchemaDecoder::new(),
-                JudgeRuntimeConfig::new(max_output_tokens)?,
-            ),
-            judge_target,
-            policy,
-        ));
-
+    fn build_custom(default_target: Category, config: CustomClassifierConfig) -> Result<Self> {
         Self::from_classifier(
-            resolved_targets,
-            classifier,
+            Self::custom_classifier(&config, false)?,
             ClassifierRouteConfig {
-                default_target: default_name,
-                classify_trigger,
-                message_hash_fallback,
+                default_target,
+                classify_trigger: config.classify_trigger,
+                message_hash_fallback: config.message_hash_fallback,
             },
         )
+    }
+
+    fn build_direct(default_target: Category, config: DirectClassifierConfig) -> Result<Self> {
+        if !config.options.contains(&default_target) {
+            return Err(LibsyError::AlgorithmError {
+                message: "direct default_target must be one of the options".into(),
+            });
+        }
+        let route = ClassifierRouteConfig {
+            default_target,
+            classify_trigger: config.classify_trigger,
+            message_hash_fallback: config.message_hash_fallback,
+        };
+        Self::from_classifier(Arc::new(DirectClassifier::new(config)?), route)
+    }
+
+    /// The judge face alone, for composite's own trigger and retained tier.
+    pub(crate) fn custom_classifier(
+        config: &CustomClassifierConfig,
+        fail_open: bool,
+    ) -> Result<Arc<dyn Classifier>> {
+        config.validate()?;
+        let contract =
+            ClassifierContract::from_inner_schema(&config.prompt, config.response_schema.clone())?;
+        let policy = match &config.policy {
+            CustomClassifierPolicy::TargetSelector { selector } => {
+                CustomPolicyRuntime::TargetSelector(TargetSelectorPolicy::new(selector)?)
+            }
+        };
+        let classifier = JudgeClassifier::new(
+            StructuredJudge::new(
+                TaskInput {
+                    recent_turn_window: config.recent_turn_window,
+                    judge_max_images: config.judge_max_images,
+                    omit_inline_instructions: false,
+                },
+                contract,
+                JsonSchemaDecoder::new(),
+                JudgeRuntimeConfig::new(config.max_output_tokens)?
+                    .with_deadline_ms(config.judge_deadline_ms)?,
+            ),
+            policy,
+        )
+        .with_error_recovery(fail_open);
+        let classifier = if fail_open {
+            classifier.with_evidence(|_, verdict| {
+                verdict.map(|_| serde_json::json!({"source": "llm-classifier"}))
+            })
+        } else {
+            classifier
+        };
+        Ok(Arc::new(classifier))
     }
 
     fn build_escalation(
-        judge_target: ModelId,
-        efficient_target: ModelId,
-        capable_target: ModelId,
         contract_config: ClassifierContractConfig,
         config: EscalationJudgeConfig,
         max_output_tokens: u64,
+        judge_deadline_ms: Option<u64>,
     ) -> Result<Self> {
         let inner = escalation::build_classifier(
-            judge_target,
-            &efficient_target,
-            &capable_target,
             contract_config,
             config,
             max_output_tokens,
+            judge_deadline_ms,
         )?;
-        let targets = vec![capable_target, efficient_target];
         Ok(Self {
-            route: FallThrough::<State>::new_with_state(targets)
+            route: FallThrough::new_with_state()
                 .with_name(ALGORITHM_NAME)
                 .with_classifier(Arc::clone(&inner)),
             inner,
@@ -737,20 +936,18 @@ impl LlmTaskClassifier {
     }
 
     /// Keeps affinity and fallback ordering identical across judge-backed modes.
-    fn from_classifier(
-        targets: Vec<ModelId>,
-        inner: Arc<dyn Classifier<State>>,
-        config: ClassifierRouteConfig,
-    ) -> Result<Self> {
-        algorithm::ensure_model_is_target(&targets, &config.default_target)?;
-        if config.message_hash_fallback && config.classify_trigger != ClassifyTrigger::NewSession {
+    fn from_classifier(inner: Arc<dyn Classifier>, config: ClassifierRouteConfig) -> Result<Self> {
+        // Only `every_request` is rejected: it retains no target, so a fallback identity has nothing to key on. Both retaining triggers can key the retained target on a message hash when the caller sends no session id.
+        if config.message_hash_fallback && config.classify_trigger == ClassifyTrigger::EveryRequest
+        {
             return Err(LibsyError::AlgorithmError {
-                message: "message_hash_fallback requires classify_trigger = new_session"
-                    .to_string(),
+                message:
+                    "message_hash_fallback requires classify_trigger = new_session or user_turn"
+                        .to_string(),
             });
         }
         // Affinity comes first so a retained assignment short-circuits the judge call.
-        let mut route = FallThrough::<State>::new_with_state(targets).with_name(ALGORITHM_NAME);
+        let mut route = FallThrough::new_with_state().with_name(ALGORITHM_NAME);
         if let Some(affinity) =
             affinity_router(config.classify_trigger, config.message_hash_fallback).as_ref()
         {
@@ -759,7 +956,7 @@ impl LlmTaskClassifier {
                 .with_processor(affinity.clone())
                 .with_classifier(affinity.clone());
         }
-        let fallback = DefaultTarget::new(config.default_target);
+        let fallback = DefaultCategoryClassifier(config.default_target);
         Ok(Self {
             route: route
                 .with_classifier(inner.clone())
@@ -770,24 +967,12 @@ impl LlmTaskClassifier {
 }
 
 #[async_trait]
-impl Classifier<State> for TaskClassifier {
+impl Classifier for LlmTaskClassifier {
     async fn score(
         &self,
         state: &mut State,
         request: &mut Request,
-        driver: Option<&Driver>,
-    ) -> Result<(Classification, Option<Response>)> {
-        self.classifier.score(state, request, driver).await
-    }
-}
-
-#[async_trait]
-impl Classifier<State> for LlmTaskClassifier {
-    async fn score(
-        &self,
-        state: &mut State,
-        request: &mut Request,
-        driver: Option<&Driver>,
+        driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         self.inner.score(state, request, driver).await
     }
@@ -810,6 +995,7 @@ impl Algorithm for LlmTaskClassifier {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use parking_lot::Mutex;
@@ -817,25 +1003,148 @@ mod tests {
 
     use super::*;
     use switchyard_protocol::{
-        ContentBlock, InstructionBlock, LlmClientError, LlmRequest, Metadata, ToolCall, ToolResult,
-        completion_text, text_request, text_response,
+        ContentBlock, ImageSource, InstructionBlock, LlmClientError, LlmRequest, Metadata, ModelId,
+        ToolCall, ToolResult, completion_text, text_request, text_response,
     };
 
     use crate::algorithms::util::llm_judge::Judge;
-    use crate::core::testing::{Serve, test_drive};
+    use crate::core::testing::{Serve, test_drive_with_models};
     use switchyard_protocol::{LlmResponse, Response};
 
     const TEST_THRESHOLD: f64 = 0.5;
 
+    type CapabilityJudge = StructuredJudge<TaskInput, SerdeDecoder<TaskClassifierVerdict>>;
+
+    fn llm_config(base_threshold: f64) -> LlmCapabilityConfig {
+        LlmCapabilityConfig {
+            base_threshold,
+            ..LlmCapabilityConfig::default()
+        }
+    }
+
+    #[test]
+    fn judge_image_limit_applies_only_to_latest_user_instructions() -> Result<()> {
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/image.png".into(),
+                detail: None,
+            },
+        };
+        let mut request = classify_request();
+        request.llm_request.messages = vec![Message {
+            phase: None,
+            role: Role::User,
+            content: vec![
+                image.clone(),
+                ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "screenshot".into(),
+                    content: vec![image.clone()],
+                    is_error: None,
+                }),
+            ],
+        }];
+        request
+            .llm_request
+            .messages
+            .insert(0, Message::new(Role::User, vec![image.clone(); 2]));
+        request.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "later-screenshot".into(),
+                content: vec![image.clone()],
+                is_error: None,
+            })],
+        ));
+        let original_messages = request.llm_request.messages.clone();
+        let mut input = TaskInput {
+            recent_turn_window: None,
+            judge_max_images: Some(1),
+            omit_inline_instructions: false,
+        };
+        input.validate_request(&request)?;
+        input.recent_turn_window = Some(10);
+        input.validate_request(&request)?;
+        request.llm_request.messages[1].content.push(image.clone());
+        assert!(matches!(
+            input.validate_request(&request),
+            Err(LibsyError::InvalidRequest { .. })
+        ));
+        request.llm_request.messages[1].content.pop();
+        input.judge_max_images = Some(0);
+        let messages = input.messages(&request);
+        let omitted = ContentBlock::Text {
+            text: "[image omitted]".into(),
+        };
+        assert_eq!(messages[0], original_messages[0]);
+        assert_eq!(messages[2], original_messages[2]);
+        assert_eq!(messages[1].content[0], omitted);
+        let ContentBlock::ToolResult(result) = &messages[1].content[1] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(result.content, vec![image]);
+        assert_eq!(request.llm_request.messages, original_messages);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decision_judge_rejects_excess_images_before_calling_the_judge() -> Result<()> {
+        use crate::{RuntimeModels, drive};
+
+        let image = ContentBlock::Image {
+            source: ImageSource::Url {
+                url: "https://example.test/frame.png".into(),
+                detail: None,
+            },
+        };
+        let mut request = classify_request();
+        request
+            .llm_request
+            .messages
+            .push(Message::new(Role::User, vec![image; 2]));
+        let router: Arc<dyn Algorithm> =
+            Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig::default()),
+                    fail_open: true,
+                    judge_max_images: Some(1),
+                    ..TaskClassifierConfig::default()
+                },
+            })?);
+        let models = Arc::new(RuntimeModels::new(runtime_models()));
+        let result = drive(router, request, models, |_| async {
+            panic!("the judge must not be called")
+        })
+        .await;
+        assert!(matches!(result, Err(LibsyError::InvalidRequest { .. })));
+        Ok(())
+    }
+
     fn test_config(base_threshold: f64) -> TaskClassifierConfig {
         TaskClassifierConfig {
-            base_threshold,
+            judge: CapabilityJudgeConfig::Llm(llm_config(base_threshold)),
             ..TaskClassifierConfig::default()
         }
     }
 
     fn policy() -> TaskClassifierPolicy {
-        TaskClassifierPolicy::new("efficient", "capable", &test_config(TEST_THRESHOLD))
+        TaskClassifierPolicy::new(&llm_config(TEST_THRESHOLD))
+    }
+
+    fn runtime_models() -> HashMap<Category, Vec<ModelId>> {
+        [
+            (Category::Judge, vec![ModelId::from("judge")]),
+            (Category::Efficient, vec![ModelId::from("efficient")]),
+            (Category::Capable, vec![ModelId::from("capable")]),
+            (
+                Category::Any,
+                vec![ModelId::from("efficient"), ModelId::from("capable")],
+            ),
+        ]
+        .into()
+    }
+
+    fn policy_driver() -> Driver {
+        Driver::new("test", Arc::new(runtime_models().into())).0
     }
 
     fn verdict(
@@ -856,7 +1165,7 @@ mod tests {
         verdict: Option<&TaskClassifierVerdict>,
     ) -> Result<ModelId> {
         policy
-            .to_classification(verdict)
+            .to_classification(verdict, &policy_driver())?
             .argmax(false)?
             .map(|score| score.target)
             .ok_or_else(|| LibsyError::AlgorithmError {
@@ -929,6 +1238,7 @@ mod tests {
                     Ok(Response {
                         llm_response: LlmResponse::Agg(text_response(None, completion)),
                         metadata: request.metadata,
+                        upstream_headers: http::HeaderMap::new(),
                     })
                 }
             }
@@ -947,16 +1257,68 @@ mod tests {
             Ok(Response {
                 llm_response: LlmResponse::Agg(text_response(None, format!("answer from {model}"))),
                 metadata: request.metadata,
+                upstream_headers: http::HeaderMap::new(),
             })
         }
+    }
+
+    /// The judge stalls before answering; every other target answers normally.
+    fn slow_judge(delay: std::time::Duration) -> impl Serve {
+        move |model: ModelId, request: Request| {
+            let model = model.to_string();
+            let slow = model == "judge";
+            async move {
+                if slow {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(Response {
+                    llm_response: LlmResponse::Agg(text_response(
+                        None,
+                        format!("answer from {model}"),
+                    )),
+                    metadata: request.metadata,
+                    upstream_headers: http::HeaderMap::new(),
+                })
+            }
+        }
+    }
+
+    /// The judge accepts the call but its stream never carries a chunk.
+    fn stalled_judge_stream() -> impl Serve {
+        use futures::StreamExt;
+        |model: ModelId, request: Request| async move {
+            let model = model.to_string();
+            let llm_response = if model == "judge" {
+                LlmResponse::Stream(futures::stream::pending().boxed())
+            } else {
+                LlmResponse::Agg(text_response(None, format!("answer from {model}")))
+            };
+            Ok(Response {
+                llm_response,
+                metadata: request.metadata,
+                upstream_headers: http::HeaderMap::new(),
+            })
+        }
+    }
+
+    fn deadline_router(fail_open: bool) -> Result<Arc<LlmTaskClassifier>> {
+        Ok(Arc::new(LlmTaskClassifier::new(
+            LlmClassifierConfig::Capability {
+                config: TaskClassifierConfig {
+                    judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                        judge_deadline_ms: Some(10),
+                        ..llm_config(TEST_THRESHOLD)
+                    }),
+                    fail_open,
+                    ..TaskClassifierConfig::default()
+                },
+            },
+        )?))
     }
 
     fn router() -> Result<Arc<LlmTaskClassifier>> {
         Ok(Arc::new(LlmTaskClassifier::new(
             LlmClassifierConfig::Capability {
-                judge_target: ModelId::from("judge"),
-                efficient_target: ModelId::from("efficient"),
-                capable_target: ModelId::from("capable"),
                 config: test_config(TEST_THRESHOLD),
             },
         )?))
@@ -997,8 +1359,13 @@ mod tests {
     async fn an_unreachable_judge_routes_capable_instead_of_failing_the_request() -> Result<()> {
         let router = router()?;
 
-        let (selected_model, response) =
-            test_drive(router, classify_request(), unreachable_judge()).await?;
+        let (selected_model, response) = test_drive_with_models(
+            router,
+            classify_request(),
+            runtime_models(),
+            unreachable_judge(),
+        )
+        .await?;
 
         assert_eq!(selected_model, "capable");
         assert_eq!(
@@ -1009,13 +1376,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_judge_failure_leaves_the_session_unassigned() -> Result<()> {
+        use crate::Step;
+        use futures::StreamExt;
+
+        let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                fail_open: false,
+                ..test_config(TEST_THRESHOLD)
+            },
+        })?);
+        let request = classify_session_request();
+        let mut steps = router.clone().run_stream(
+            request.clone(),
+            Arc::new(runtime_models().into()),
+            State::default(),
+        );
+        let Some(Ok(Step::CallModel(call))) = steps.next().await else {
+            panic!("expected judge call");
+        };
+        let error = LibsyError::client_call("judge", LlmClientError::General("unavailable".into()));
+        assert!(call.respond(std::future::ready(Err(error))).await.is_err());
+        let terminal = steps.next().await;
+
+        let recorder = Arc::new(Recorder::default());
+        let (target, _) =
+            test_drive_with_models(router, request, runtime_models(), recorder.serve()).await?;
+        assert_eq!(target, "efficient");
+        assert_eq!(recorder.calls(), ["judge", "efficient"]);
+        assert!(matches!(terminal, Some(Err(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_judge_past_its_deadline_routes_capable() -> Result<()> {
+        let (selected_model, response) = test_drive_with_models(
+            deadline_router(true)?,
+            classify_request(),
+            runtime_models(),
+            slow_judge(std::time::Duration::from_millis(500)),
+        )
+        .await?;
+
+        assert_eq!(selected_model, "capable");
+        assert_eq!(
+            response.llm_response.as_agg().map(completion_text),
+            Some("answer from capable".to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stalled_judge_stream_is_cut_by_the_deadline() -> Result<()> {
+        // The judge returned headers promptly, so only a bound on the whole
+        // consultation — the drain included — can end this turn.
+        let (selected_model, _) = test_drive_with_models(
+            deadline_router(true)?,
+            classify_request(),
+            runtime_models(),
+            stalled_judge_stream(),
+        )
+        .await?;
+
+        assert_eq!(selected_model, "capable");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_judge_past_its_deadline_stops_when_not_failing_open() -> Result<()> {
+        let outcome = test_drive_with_models(
+            deadline_router(false)?,
+            classify_request(),
+            runtime_models(),
+            slow_judge(std::time::Duration::from_millis(500)),
+        )
+        .await;
+        let error = outcome
+            .err()
+            .expect("a deadline expiry with fail_open = false must stop the request");
+
+        assert!(
+            matches!(
+                error,
+                LibsyError::ClientCall {
+                    source: LlmClientError::Timeout { .. },
+                    ..
+                }
+            ),
+            "expected a client timeout, got {error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_zero_judge_deadline_is_rejected_in_every_mode() {
+        let capability = LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    judge_deadline_ms: Some(0),
+                    ..llm_config(TEST_THRESHOLD)
+                }),
+                ..TaskClassifierConfig::default()
+            },
+        };
+        assert!(
+            LlmTaskClassifier::new(capability).is_err(),
+            "capability mode must reject judge_deadline_ms = 0"
+        );
+
+        let mut custom = CustomClassifierConfig::new(
+            "Route by topic.",
+            serde_json::json!({"type": "object"}),
+            CustomClassifierPolicy::target_selector("/target"),
+        );
+        custom.judge_deadline_ms = Some(0);
+        assert!(
+            LlmTaskClassifier::new(LlmClassifierConfig::Custom {
+                default_target: Category::Capable,
+                config: custom,
+            })
+            .is_err(),
+            "custom mode must reject judge_deadline_ms = 0"
+        );
+
+        let escalation = LlmClassifierConfig::Escalation {
+            contract: ClassifierContractConfig::default(),
+            config: EscalationJudgeConfig::default(),
+            max_output_tokens: DEFAULT_JUDGE_MAX_OUTPUT_TOKENS,
+            judge_deadline_ms: Some(0),
+        };
+        assert!(
+            LlmTaskClassifier::new(escalation).is_err(),
+            "escalation mode must reject judge_deadline_ms = 0"
+        );
+    }
+
+    #[test]
+    fn classifier_config_parses_a_judge_deadline() {
+        let config: TaskClassifierConfig = serde_json::from_value(serde_json::json!({
+            "base_threshold": 0.5,
+            "judge_deadline_ms": 250,
+        }))
+        .expect("a configured judge deadline should parse");
+        let CapabilityJudgeConfig::Llm(judge) = config.judge else {
+            panic!("expected the LLM judge variant");
+        };
+        assert_eq!(judge.judge_deadline_ms, Some(250));
+
+        let config: TaskClassifierConfig = serde_json::from_value(serde_json::json!({
+            "base_threshold": 0.5,
+        }))
+        .expect("an unset judge deadline should parse");
+        let CapabilityJudgeConfig::Llm(judge) = config.judge else {
+            panic!("expected the LLM judge variant");
+        };
+        assert_eq!(judge.judge_deadline_ms, None);
+    }
+
+    #[tokio::test]
     async fn classifier_judges_each_request_without_affinity() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = router()?;
-        let request = classify_request;
+        let request = classify_request();
+        let models = runtime_models();
 
-        test_drive(router.clone(), request(), recorder.serve()).await?;
-        test_drive(router.clone(), request(), recorder.serve()).await?;
+        test_drive_with_models(
+            router.clone(),
+            request.clone(),
+            models.clone(),
+            recorder.serve(),
+        )
+        .await?;
+        test_drive_with_models(router, request, models, recorder.serve()).await?;
 
         assert_eq!(
             recorder.calls(),
@@ -1037,16 +1570,22 @@ mod tests {
     async fn classifier_config_sets_the_judge_completion_cap() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-            judge_target: ModelId::from("judge"),
-            efficient_target: ModelId::from("efficient"),
-            capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
-                max_output_tokens: 512,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    max_output_tokens: 512,
+                    ..llm_config(TEST_THRESHOLD)
+                }),
                 ..test_config(TEST_THRESHOLD)
             },
         })?);
 
-        test_drive(router, classify_request(), recorder.serve()).await?;
+        test_drive_with_models(
+            router,
+            classify_request(),
+            runtime_models(),
+            recorder.serve(),
+        )
+        .await?;
 
         assert_eq!(recorder.judge_max_output_tokens(), vec![Some(512)]);
         Ok(())
@@ -1056,17 +1595,23 @@ mod tests {
     async fn classifier_config_overrides_the_packaged_prompt() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-            judge_target: ModelId::from("judge"),
-            efficient_target: ModelId::from("efficient"),
-            capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
-                contract: ClassifierContractConfig::default()
-                    .with_prompt("Custom capability rubric."),
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    contract: ClassifierContractConfig::default()
+                        .with_prompt("Custom capability rubric."),
+                    ..llm_config(TEST_THRESHOLD)
+                }),
                 ..test_config(TEST_THRESHOLD)
             },
         })?);
 
-        test_drive(router, classify_request(), recorder.serve()).await?;
+        test_drive_with_models(
+            router,
+            classify_request(),
+            runtime_models(),
+            recorder.serve(),
+        )
+        .await?;
 
         let prompts = recorder.judge_system_prompts();
         assert_eq!(prompts.len(), 1);
@@ -1078,18 +1623,22 @@ mod tests {
     async fn classifier_config_enables_new_session_trigger() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-            judge_target: ModelId::from("judge"),
-            efficient_target: ModelId::from("efficient"),
-            capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
                 classify_trigger: ClassifyTrigger::NewSession,
                 ..test_config(TEST_THRESHOLD)
             },
         })?);
 
-        let session_request = classify_session_request;
-        test_drive(router.clone(), session_request(), recorder.serve()).await?;
-        test_drive(router.clone(), session_request(), recorder.serve()).await?;
+        let request = classify_session_request();
+        let models = runtime_models();
+        test_drive_with_models(
+            router.clone(),
+            request.clone(),
+            models.clone(),
+            recorder.serve(),
+        )
+        .await?;
+        test_drive_with_models(router, request, models, recorder.serve()).await?;
 
         assert_eq!(recorder.calls(), vec!["judge", "efficient", "efficient"]);
         Ok(())
@@ -1099,9 +1648,6 @@ mod tests {
     async fn classifier_config_reuses_message_hash_affinity_for_a_follow_up() -> Result<()> {
         let recorder = Arc::new(Recorder::default());
         let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-            judge_target: ModelId::from("judge"),
-            efficient_target: ModelId::from("efficient"),
-            capable_target: ModelId::from("capable"),
             config: TaskClassifierConfig {
                 classify_trigger: ClassifyTrigger::NewSession,
                 message_hash_fallback: true,
@@ -1110,15 +1656,403 @@ mod tests {
             },
         })?);
 
-        test_drive(router.clone(), classify_request(), recorder.serve()).await?;
-        test_drive(
+        let models = runtime_models();
+        test_drive_with_models(
             router.clone(),
+            classify_request(),
+            models.clone(),
+            recorder.serve(),
+        )
+        .await?;
+        test_drive_with_models(
+            router,
             classify_follow_up_request(),
+            models,
             recorder.serve(),
         )
         .await?;
 
         assert_eq!(recorder.calls(), vec!["judge", "efficient", "efficient"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_classifier_uses_each_requests_runtime_models() -> Result<()> {
+        let router = Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+            config: TaskClassifierConfig {
+                classify_trigger: ClassifyTrigger::NewSession,
+                ..test_config(TEST_THRESHOLD)
+            },
+        })?);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let serve = |calls: Arc<Mutex<Vec<String>>>| {
+            move |model: ModelId, _request: Request| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.lock().push(model.to_string());
+                    let text = if model.as_str().starts_with("judge-") {
+                        r#"{"crux":"bounded task","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#.to_string()
+                    } else {
+                        model.to_string()
+                    };
+                    Ok(Response {
+                        llm_response: LlmResponse::Agg(text_response(None, text)),
+                        metadata: None,
+                        upstream_headers: Default::default(),
+                    })
+                }
+            }
+        };
+        let models = |suffix: &str| -> HashMap<Category, Vec<ModelId>> {
+            [
+                (
+                    Category::Judge,
+                    vec![ModelId::from(format!("judge-{suffix}"))],
+                ),
+                (
+                    Category::Efficient,
+                    vec![ModelId::from(format!("efficient-{suffix}"))],
+                ),
+                (
+                    Category::Capable,
+                    vec![ModelId::from(format!("capable-{suffix}"))],
+                ),
+                (
+                    Category::Any,
+                    vec![
+                        ModelId::from(format!("efficient-{suffix}")),
+                        ModelId::from(format!("capable-{suffix}")),
+                    ],
+                ),
+            ]
+            .into()
+        };
+        let request = classify_session_request();
+
+        let (first, _) = test_drive_with_models(
+            router.clone(),
+            request.clone(),
+            models("a"),
+            serve(Arc::clone(&calls)),
+        )
+        .await?;
+        let (second, _) =
+            test_drive_with_models(router, request, models("b"), serve(Arc::clone(&calls))).await?;
+
+        assert_eq!(first, "efficient-a");
+        assert_eq!(second, "efficient-b");
+        assert_eq!(
+            &*calls.lock(),
+            &["judge-a", "efficient-a", "judge-b", "efficient-b"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decision_judge_routes_on_capable_probability() -> Result<()> {
+        use crate::{Call, RuntimeModels, drive};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use switchyard_protocol::{
+            BooleanEstimate, DecisionAnswer, DecisionResponse, DecisionValue, Probability,
+            ProviderConfidence,
+        };
+
+        let settings = DecisionJudgeConfig {
+            cutoff: Some(0.4),
+            ..DecisionJudgeConfig::default()
+        };
+        let mut request = classify_session_request();
+        request.llm_request.messages.push(Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "private reasoning".into(),
+                    signature: None,
+                    details: vec![],
+                },
+                ContentBlock::Text {
+                    text: "visible progress".into(),
+                },
+            ],
+        ));
+        request
+            .llm_request
+            .messages
+            .push(Message::text(Role::User, "latest follow-up"));
+        let original_messages = request.llm_request.messages.clone();
+        let expected_task = json!([
+            original_messages[0].clone(),
+            Message::text(Role::Assistant, "visible progress"),
+            Message::text(Role::User, "latest follow-up"),
+        ]);
+
+        for (name, score, fail_open, expected) in [
+            ("above", 0.45, true, Some("capable")),
+            ("equal", 0.4, true, Some("efficient")),
+            ("below", 0.39, false, Some("efficient")),
+            ("missing answer", 0.0, true, Some("capable")),
+            ("no distribution", 0.0, true, Some("capable")),
+            ("wrong type", 0.0, true, Some("capable")),
+            ("out of range", 1.1, true, Some("capable")),
+            ("nonfinite", f64::NAN, true, Some("capable")),
+            ("missing probability", 0.0, true, Some("capable")),
+            ("missing answer", 0.0, false, None),
+            ("no distribution", 0.0, false, None),
+            ("wrong type", 0.0, false, None),
+            ("out of range", 1.1, false, None),
+            ("negative", -0.1, false, None),
+            ("nonfinite", f64::NAN, false, None),
+            ("infinite", f64::INFINITY, false, None),
+            ("missing probability", 0.0, false, None),
+            ("provider error", 0.0, true, Some("capable")),
+            ("provider error", 0.0, false, None),
+            ("dropped reply", 0.0, true, Some("capable")),
+            ("custom choices", 0.45, false, Some("capable")),
+        ] {
+            let mut config = settings.clone();
+            if name == "below" {
+                config.instructions = Some("Choose capable when the task needs it.".into());
+            }
+            if name == "custom choices" {
+                config.choices[0].id = "complex".into();
+                config.choices[1].id = "simple".into();
+                config.apply_cutoff_to = "complex".into();
+            }
+            let override_instructions = config.instructions.clone();
+            let choice_ids = [config.choices[0].id.clone(), config.choices[1].id.clone()];
+            let router: Arc<dyn Algorithm> =
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                    config: TaskClassifierConfig {
+                        judge: CapabilityJudgeConfig::Decision(config),
+                        fail_open,
+                        recent_turn_window: None,
+                        classify_trigger: ClassifyTrigger::NewSession,
+                        ..TaskClassifierConfig::default()
+                    },
+                })?);
+            let calls = AtomicUsize::new(0);
+            let serve = |call| {
+                let calls = &calls;
+                let expected_task = &expected_task;
+                let override_instructions = &override_instructions;
+                let [capable_id, efficient_id] = choice_ids.clone();
+                async move {
+                    let Call::Decision(call) = call else {
+                        panic!("judge must use the decision step")
+                    };
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(call.model, "judge");
+                    assert_eq!(call.request.model, Some("judge".into()));
+                    assert_eq!(
+                        serde_json::to_value(&call.request.input).unwrap(),
+                        *expected_task
+                    );
+                    assert_eq!(call.request.questions.len(), 1);
+                    let question = &call.request.questions["route"];
+                    let switchyard_protocol::DecisionKind::Choice { options } = &question.kind
+                    else {
+                        panic!("expected a choice")
+                    };
+                    assert_eq!(
+                        options
+                            .iter()
+                            .map(|option| option.id.as_str())
+                            .collect::<Vec<_>>(),
+                        [capable_id.as_str(), efficient_id.as_str()]
+                    );
+                    if let Some(instructions) = override_instructions {
+                        assert_eq!(&question.instructions, instructions);
+                    } else {
+                        assert!(
+                            question
+                                .instructions
+                                .as_str()
+                                .is_some_and(|text| !text.is_empty())
+                        );
+                    }
+                    if name == "provider error" {
+                        return call
+                            .respond(std::future::ready(Err(LibsyError::client_call(
+                                "judge",
+                                LlmClientError::General("private provider body".into()),
+                            ))))
+                            .await;
+                    }
+                    if name == "dropped reply" {
+                        drop(call);
+                        return Ok(());
+                    }
+                    let value = if name == "wrong type" {
+                        DecisionValue::Boolean(BooleanEstimate::Value(true))
+                    } else {
+                        DecisionValue::Choice {
+                            selected: efficient_id.clone(),
+                            probabilities: (name != "no distribution").then(|| {
+                                BTreeMap::from([
+                                    (
+                                        if name == "missing probability" {
+                                            "other".into()
+                                        } else {
+                                            capable_id.clone()
+                                        },
+                                        Probability(score),
+                                    ),
+                                    (efficient_id.clone(), Probability(1.0 - score)),
+                                ])
+                            }),
+                        }
+                    };
+                    let answers = if name == "missing answer" {
+                        BTreeMap::new()
+                    } else {
+                        BTreeMap::from([(
+                            "route".into(),
+                            DecisionAnswer {
+                                value,
+                                provider_confidence: Some(ProviderConfidence(0.99)),
+                            },
+                        )])
+                    };
+                    call.respond(std::future::ready(Ok(DecisionResponse {
+                        id: None,
+                        model: Some("provider-judge".into()),
+                        answers,
+                        usage: Default::default(),
+                    })))
+                    .await
+                }
+            };
+            let models = Arc::new(RuntimeModels::new(runtime_models()));
+            let result = drive(router.clone(), request.clone(), models.clone(), &serve).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
+            let Some(expected) = expected else {
+                if name == "provider error" {
+                    assert!(
+                        matches!(result, Err(LibsyError::ClientCall { .. })),
+                        "{name}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(LibsyError::InvalidDecision { target, .. }) if target == "judge"),
+                        "expected invalid decision error: {name}"
+                    );
+                }
+                continue;
+            };
+            let outcome = result?;
+            assert_eq!(outcome.selected_model_id()?, expected, "{name}");
+            assert!(outcome.response.is_none());
+            assert_eq!(outcome.request.llm_request.messages, original_messages);
+            let metadata = outcome.metadata.expect("routing metadata");
+            assert_eq!(metadata.judgments.len(), 1);
+            let evidence = metadata.evidence.expect("routing evidence");
+            if matches!(name, "above" | "equal" | "below" | "custom choices") {
+                assert_eq!(metadata.judgments[0].target.as_deref(), Some(expected));
+                assert_eq!(evidence["source"], "decision_classifier");
+                assert_eq!(evidence["verdict"], expected);
+                assert_eq!(evidence["capable_threshold"], 0.4);
+                assert_eq!(evidence["capable_score"], score);
+            } else {
+                let reason = match name {
+                    "provider error" => "client_error",
+                    "dropped reply" => "call_error",
+                    _ => "invalid_verdict",
+                };
+                assert_eq!(
+                    evidence,
+                    json!({"source": "fail_open", "reason_code": reason})
+                );
+            }
+            let retained = drive(router, request.clone(), models, &serve).await?;
+            assert_eq!(retained.selected_model_id()?, expected);
+            assert!(
+                retained
+                    .metadata
+                    .expect("retained metadata")
+                    .judgments
+                    .is_empty()
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "affinity should skip the judge: {name}"
+            );
+        }
+        for cutoff in [-0.1, 1.1, f64::NAN] {
+            let mut config = settings.clone();
+            config.cutoff = Some(cutoff);
+            assert!(
+                LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                    config: TaskClassifierConfig {
+                        judge: CapabilityJudgeConfig::Decision(config),
+                        ..TaskClassifierConfig::default()
+                    },
+                })
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_judge_falls_back_to_the_default_target() -> Result<()> {
+        use crate::{Call, RuntimeModels, drive};
+        use std::collections::BTreeMap;
+        use switchyard_protocol::{DecisionAnswer, DecisionResponse, DecisionValue};
+
+        for (reply, fail_open, expected) in [
+            (Some("unknown"), true, Some("efficient")),
+            (Some("unknown"), false, None),
+            (None, true, Some("efficient")),
+            (None, false, None),
+        ] {
+            let router: Arc<dyn Algorithm> =
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Direct {
+                    default_target: Category::Efficient,
+                    config: DirectClassifierConfig {
+                        options: vec![Category::Efficient, Category::Capable],
+                        fail_open,
+                        classify_trigger: ClassifyTrigger::EveryRequest,
+                        message_hash_fallback: false,
+                        recent_turn_window: None,
+                    },
+                })?);
+            let serve = |call| async move {
+                let Call::Decision(call) = call else {
+                    panic!("judge must use the decision step")
+                };
+                let response = match reply {
+                    Some(selected) => Ok(DecisionResponse {
+                        id: None,
+                        model: None,
+                        answers: BTreeMap::from([(
+                            "route".into(),
+                            DecisionAnswer {
+                                value: DecisionValue::Choice {
+                                    selected: selected.into(),
+                                    probabilities: None,
+                                },
+                                provider_confidence: None,
+                            },
+                        )]),
+                        usage: Default::default(),
+                    }),
+                    None => Err(LibsyError::client_call(
+                        "judge",
+                        LlmClientError::General("unavailable".into()),
+                    )),
+                };
+                call.respond(std::future::ready(response)).await
+            };
+            let models = Arc::new(RuntimeModels::new(runtime_models()));
+            let result = drive(router, classify_request(), models, &serve).await;
+            match expected {
+                Some(expected) => assert_eq!(result?.selected_model_id()?, expected),
+                None => assert!(result.is_err()),
+            }
+        }
         Ok(())
     }
 
@@ -1135,8 +2069,8 @@ mod tests {
     #[test]
     fn the_threshold_moves_the_routing_boundary() -> Result<()> {
         let borderline = verdict(0.5, "supported", "SUP-1");
-        let strict = TaskClassifierPolicy::new("efficient", "capable", &test_config(0.9));
-        let lenient = TaskClassifierPolicy::new("efficient", "capable", &test_config(0.1));
+        let strict = TaskClassifierPolicy::new(&llm_config(0.9));
+        let lenient = TaskClassifierPolicy::new(&llm_config(0.1));
         assert_eq!(selected(&strict, Some(&borderline))?, "capable");
         assert_eq!(selected(&lenient, Some(&borderline))?, "efficient");
         Ok(())
@@ -1163,9 +2097,6 @@ mod tests {
         for bad in [1.5, -0.1, f64::NAN, f64::INFINITY] {
             assert!(
                 LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                    judge_target: ModelId::from("judge"),
-                    efficient_target: ModelId::from("e"),
-                    capable_target: ModelId::from("c"),
                     config: test_config(bad),
                 })
                 .is_err(),
@@ -1174,44 +2105,85 @@ mod tests {
         }
         for config in [
             TaskClassifierConfig {
-                base_threshold: 0.5,
-                threshold_step: -0.1,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    threshold_step: -0.1,
+                    ..LlmCapabilityConfig::default()
+                }),
                 ..TaskClassifierConfig::default()
             },
             TaskClassifierConfig {
-                base_threshold: 0.8,
-                threshold_step: 0.11,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.8,
+                    threshold_step: 0.11,
+                    ..LlmCapabilityConfig::default()
+                }),
                 ..TaskClassifierConfig::default()
             },
             TaskClassifierConfig {
-                base_threshold: 0.5,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    ..LlmCapabilityConfig::default()
+                }),
                 message_hash_fallback: true,
                 ..TaskClassifierConfig::default()
             },
             TaskClassifierConfig {
-                base_threshold: 0.5,
-                max_output_tokens: 0,
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    max_output_tokens: 0,
+                    ..LlmCapabilityConfig::default()
+                }),
                 ..TaskClassifierConfig::default()
             },
         ] {
-            assert!(
-                LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                    judge_target: ModelId::from("judge"),
-                    efficient_target: ModelId::from("e"),
-                    capable_target: ModelId::from("c"),
-                    config,
-                })
-                .is_err()
-            );
+            assert!(LlmTaskClassifier::new(LlmClassifierConfig::Capability { config }).is_err());
         }
         for base_threshold in [0.0, 1.0] {
             LlmTaskClassifier::new(LlmClassifierConfig::Capability {
-                judge_target: ModelId::from("judge"),
-                efficient_target: ModelId::from("e"),
-                capable_target: ModelId::from("c"),
                 config: test_config(base_threshold),
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn message_hash_fallback_accepts_retaining_triggers() -> Result<()> {
+        // Only `every_request` is rejected: it retains no target, so a fallback
+        // identity has nothing to key on. Both retaining triggers may key the
+        // retained target on a message hash when the caller sends no session id.
+        for trigger in [ClassifyTrigger::NewSession, ClassifyTrigger::UserTurn] {
+            let config = TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                    base_threshold: 0.5,
+                    ..LlmCapabilityConfig::default()
+                }),
+                classify_trigger: trigger,
+                message_hash_fallback: true,
+                ..TaskClassifierConfig::default()
+            };
+            LlmTaskClassifier::new(LlmClassifierConfig::Capability { config }).map_err(
+                |error| LibsyError::AlgorithmError {
+                    message: format!("{trigger:?} with message_hash_fallback rejected: {error}"),
+                },
+            )?;
+        }
+        let every_request = TaskClassifierConfig {
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                base_threshold: 0.5,
+                ..LlmCapabilityConfig::default()
+            }),
+            classify_trigger: ClassifyTrigger::EveryRequest,
+            message_hash_fallback: true,
+            ..TaskClassifierConfig::default()
+        };
+        assert!(
+            LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                config: every_request
+            })
+            .is_err(),
+            "every_request with message_hash_fallback should stay rejected"
+        );
         Ok(())
     }
 
@@ -1233,7 +2205,7 @@ mod tests {
             None,
         ];
         for verdict in unusable {
-            let classification = policy.to_classification(verdict.as_ref());
+            let classification = policy.to_classification(verdict.as_ref(), &policy_driver())?;
             assert!(matches!(classification, Classification::Ambiguous(_)));
             assert!(classification.argmax(false)?.is_none());
             assert!(classification.argmax(true)?.is_none());
@@ -1243,14 +2215,10 @@ mod tests {
 
     #[test]
     fn capability_boundaries_apply_monotonic_threshold_steps() -> Result<()> {
-        let policy = TaskClassifierPolicy::new(
-            "efficient",
-            "capable",
-            &TaskClassifierConfig {
-                threshold_step: 0.1,
-                ..test_config(0.4)
-            },
-        );
+        let policy = TaskClassifierPolicy::new(&LlmCapabilityConfig {
+            threshold_step: 0.1,
+            ..llm_config(0.4)
+        });
 
         assert_eq!(
             selected(&policy, Some(&verdict(0.4, "supported", "SUP-2")))?,
@@ -1279,11 +2247,64 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn unmatched_steps_raise_only_the_unmatched_threshold() -> Result<()> {
+        let policy = TaskClassifierPolicy::new(&LlmCapabilityConfig {
+            threshold_step: 0.1,
+            unmatched_steps: 2,
+            ..llm_config(0.75)
+        });
+
+        // 0.85 clears one step but not two: unmatched now routes to the capable target.
+        assert_eq!(
+            selected(&policy, Some(&verdict(0.85, "unmatched", "none")))?,
+            "capable"
+        );
+        assert_eq!(
+            selected(&policy, Some(&verdict(0.95, "unmatched", "none")))?,
+            "efficient"
+        );
+        // Other boundaries keep their steps.
+        assert_eq!(
+            selected(&policy, Some(&verdict(0.85, "uncertain", "UNC-1")))?,
+            "efficient"
+        );
+        assert_eq!(
+            selected(&policy, Some(&verdict(0.75, "supported", "SUP-2")))?,
+            "efficient"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_steps_default_to_one_and_reject_values_above_two() {
+        let parsed: TaskClassifierConfig =
+            serde_json::from_value(serde_json::json!({ "base_threshold": 0.5 }))
+                .expect("config without unmatched_steps parses");
+        let CapabilityJudgeConfig::Llm(judge) = &parsed.judge else {
+            panic!("a flat capability config builds an LLM judge");
+        };
+        assert_eq!(judge.unmatched_steps, 1);
+
+        let invalid = TaskClassifierConfig {
+            judge: CapabilityJudgeConfig::Llm(LlmCapabilityConfig {
+                unmatched_steps: 3,
+                ..llm_config(0.5)
+            }),
+            ..TaskClassifierConfig::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
+
     /// The text of each message a judge with `recent_turn_window` would be sent.
     /// The no-window case is covered by `capability_judge_builds_a_structured_request`.
     fn capability_judge(recent_turn_window: Option<usize>) -> Result<CapabilityJudge> {
         Ok(StructuredJudge::new(
-            TaskInput { recent_turn_window },
+            TaskInput {
+                recent_turn_window,
+                judge_max_images: None,
+                omit_inline_instructions: false,
+            },
             LlmTaskClassifier::load_capability_contract(&ClassifierContractConfig::default())?,
             SerdeDecoder::new(),
             JudgeRuntimeConfig::new(DEFAULT_JUDGE_MAX_OUTPUT_TOKENS)?,
@@ -1296,6 +2317,10 @@ mod tests {
             llm_request: LlmRequest {
                 messages: vec![
                     Message::text(Role::System, "client instructions"),
+                    Message::text(
+                        Role::User,
+                        "<environment_context>setup</environment_context>",
+                    ),
                     Message::text(Role::User, "initial task"),
                     Message::text(Role::Assistant, "old response"),
                     Message::text(Role::User, "old follow-up"),
@@ -1338,27 +2363,70 @@ mod tests {
     }
 
     fn tool_call(id: &str) -> Message {
-        Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolCall(ToolCall {
+        Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
                 id: id.to_string(),
                 name: "search".to_string(),
                 arguments: Value::Null,
             })],
-        }
+        )
     }
 
     fn tool_result(id: &str) -> Message {
-        Message {
-            role: Role::Tool,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: id.to_string(),
                 content: vec![ContentBlock::Text {
                     text: "tool output".to_string(),
                 }],
                 is_error: None,
             })],
-        }
+        )
+    }
+
+    #[test]
+    fn default_task_input_keeps_user_content_around_tool_results() {
+        let context = Message::text(
+            Role::User,
+            "<environment_context><current_date>2026-10-31</current_date></environment_context>",
+        );
+        let mut result = tool_result("call-1");
+        result.role = Role::User;
+        let mut mixed = result.clone();
+        mixed.content.push(ContentBlock::Text {
+            text: "latest follow-up".to_string(),
+        });
+        let input = TaskInput {
+            recent_turn_window: None,
+            judge_max_images: None,
+            omit_inline_instructions: false,
+        };
+        let mut request = Request {
+            llm_request: LlmRequest {
+                messages: vec![
+                    context.clone(),
+                    result.clone(),
+                    Message::text(Role::User, "initial task"),
+                    tool_call("call-1"),
+                    mixed,
+                    result.clone(),
+                    context,
+                ],
+                ..LlmRequest::default()
+            },
+            ..Request::default()
+        };
+        assert_eq!(
+            input.build_messages(&State::default(), &request),
+            vec![
+                Message::text(Role::User, "initial task"),
+                Message::text(Role::User, "latest follow-up"),
+            ]
+        );
+        request.llm_request.messages = vec![result];
+        assert!(input.build_messages(&State::default(), &request).is_empty());
     }
 
     /// A count-based window can begin on a tool result, which leaves the call that
@@ -1378,7 +2446,7 @@ mod tests {
         ];
 
         // The five-message tail begins exactly on the tool result.
-        let kept = trim_messages(&messages, 5);
+        let kept: Vec<_> = trim_messages(&messages, 5).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -1410,7 +2478,7 @@ mod tests {
         ];
 
         // The four-message tail begins on the first result, whose own call sits one earlier.
-        let kept = trim_messages(&messages, 4);
+        let kept: Vec<_> = trim_messages(&messages, 4).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -1440,7 +2508,7 @@ mod tests {
             Message::text(Role::User, "recent 2"),
         ];
 
-        let kept = trim_messages(&messages, 3);
+        let kept: Vec<_> = trim_messages(&messages, 3).into_iter().cloned().collect();
 
         assert_eq!(
             kept,
@@ -1465,6 +2533,135 @@ mod tests {
             Some(TRAILING_ROUTING_INSTRUCTION)
         );
         Ok(())
+    }
+
+    /// Reasoning is provider-private and some upstreams reject it replayed without the
+    /// opaque state it was issued with, so it must not reach a windowed classifier
+    /// request. Visible assistant text and complete tool pairs still do, and a turn
+    /// whose only content was reasoning is dropped rather than left behind empty.
+    #[test]
+    fn a_window_drops_reasoning_but_keeps_visible_text_and_tool_pairs() {
+        let messages = vec![
+            Message::text(Role::System, "client instructions"),
+            Message::text(Role::User, "initial task"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::Reasoning {
+                        text: "private chain of thought".to_string(),
+                        signature: None,
+                        details: Vec::new(),
+                    },
+                    ContentBlock::Text {
+                        text: "visible answer".to_string(),
+                    },
+                ],
+            ),
+            tool_call("call-1"),
+            tool_result("call-1"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::Reasoning {
+                    text: "reasoning-only turn".to_string(),
+                    signature: None,
+                    details: Vec::new(),
+                }],
+            ),
+            Message::text(Role::User, "follow-up"),
+        ];
+        let request = Request {
+            llm_request: LlmRequest {
+                messages,
+                ..LlmRequest::default()
+            },
+            raw_request: None,
+            metadata: None,
+        };
+
+        let built = TaskInput {
+            recent_turn_window: Some(10),
+            judge_max_images: None,
+            omit_inline_instructions: false,
+        }
+        .build_messages(&State::default(), &request);
+
+        assert!(
+            !built
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, ContentBlock::Reasoning { .. })),
+            "{built:?}"
+        );
+        assert!(
+            built
+                .iter()
+                .any(|message| message.text_content("\n").as_deref() == Some("visible answer"))
+        );
+        assert!(built.contains(&tool_call("call-1")));
+        assert!(built.contains(&tool_result("call-1")));
+        // Six of the seven fixtures survive — the reasoning-only turn is gone entirely
+        // rather than left behind empty — plus the trailing routing instruction.
+        assert_eq!(built.len(), 7);
+        assert!(built.iter().all(|message| !message.content.is_empty()));
+    }
+
+    #[test]
+    fn a_window_drops_a_turn_left_empty_once_its_reasoning_is_removed() {
+        // OpenAI Chat decoding places an empty text placeholder beside the reasoning of
+        // an assistant message that carries `reasoning_content` alone. Removing the
+        // reasoning has to take the placeholder with it: an Anthropic judge rejects a
+        // message whose text is empty, and the whole client request then fails.
+        let body = serde_json::json!({
+            "model": "qa/windowed",
+            "messages": [
+                {"role": "user", "content": "Reply with the number four."},
+                {"role": "assistant", "reasoning_content": "private chain of thought"},
+                {"role": "user", "content": "This is still a simple number lookup."}
+            ]
+        });
+        let request = Request {
+            llm_request: switchyard_translation::decode_request(
+                switchyard_translation::WireFormat::OpenAiChat,
+                &body,
+            )
+            .expect("client request decodes"),
+            ..Request::default()
+        };
+
+        let built = TaskInput {
+            judge_max_images: None,
+            omit_inline_instructions: false,
+            recent_turn_window: Some(8),
+        }
+        .build_messages(&State::default(), &request);
+
+        assert_eq!(
+            built,
+            vec![
+                Message::text(Role::User, "Reply with the number four."),
+                Message::text(Role::User, "This is still a simple number lookup."),
+                Message::text(Role::User, TRAILING_ROUTING_INSTRUCTION),
+            ]
+        );
+        let judge_request = LlmRequest {
+            messages: built,
+            ..LlmRequest::default()
+        };
+        let encoded = switchyard_translation::encode_request(
+            &judge_request,
+            switchyard_translation::WireFormat::AnthropicMessages,
+        )
+        .expect("judge request encodes");
+        let has_empty_text = encoded["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .flat_map(|message| match &message["content"] {
+                Value::Array(blocks) => blocks.iter().map(|block| &block["text"]).collect(),
+                content => vec![content],
+            })
+            .any(|text| text.as_str().is_some_and(str::is_empty));
+        assert!(!has_empty_text, "{encoded}");
     }
 
     #[test]
@@ -1598,6 +2795,8 @@ mod tests {
         let judge: CapabilityJudge = StructuredJudge::new(
             TaskInput {
                 recent_turn_window: None,
+                judge_max_images: None,
+                omit_inline_instructions: false,
             },
             contract,
             SerdeDecoder::new(),

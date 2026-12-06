@@ -4,15 +4,15 @@
 //! Response encoding glue for libsy server endpoints.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::response::{IntoResponse, Response as HttpResponse};
 use switchyard_protocol::{LlmResponse, ProviderExtensions, Response as AlgorithmResponse};
-use switchyard_translation::{
-    WireFormat, encode_aggregated_response_with_extensions, encode_stream_with_extensions,
-};
+use switchyard_translation::{WireFormat, encode_stream_with_extensions};
 
 use crate::sse::frame_stream;
+use switchyard_llm_client::observed_translation;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -24,10 +24,11 @@ pub(crate) fn into_http_response(
     target_format: WireFormat,
     served_model: Option<String>,
     request_extensions: ProviderExtensions,
+    redactor: Arc<crate::redaction::Redactor>,
 ) -> Result<HttpResponse, BoxError> {
     match response.llm_response {
         LlmResponse::Agg(response) => {
-            let body = encode_aggregated_response_with_extensions(
+            let body = observed_translation::encode_response(
                 &response,
                 target_format,
                 served_model.as_deref(),
@@ -42,7 +43,7 @@ pub(crate) fn into_http_response(
                 served_model,
                 &request_extensions,
             )?;
-            Ok(frame_stream(events, target_format).into_response())
+            Ok(frame_stream(events, target_format, redactor).into_response())
         }
     }
 }

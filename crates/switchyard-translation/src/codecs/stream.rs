@@ -13,7 +13,6 @@ use crate::LlmResponseChunk;
 use crate::codecs::anthropic::AnthropicMessagesStreamCodec;
 use crate::codecs::openai_chat::OpenAiChatStreamCodec;
 use crate::codecs::responses::OpenAiResponsesStreamCodec;
-use crate::engine::{FormatRegistry, TranslationEngine};
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
@@ -42,9 +41,6 @@ pub struct StreamTranslationState {
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
     pub(crate) stop_reason: Option<String>,
-    /// Refusal metadata carried by the source, replayed instead of a synthesized
-    /// object so a named policy category and its explanation are not flattened away.
-    pub(crate) stop_details: Option<Value>,
     pub(crate) emitted_message_delta: bool,
 
     pub(crate) next_content_index: usize,
@@ -52,19 +48,70 @@ pub struct StreamTranslationState {
     pub(crate) text_block_started: bool,
     pub(crate) emitted_content_block: bool,
     pub(crate) tool_states: BTreeMap<usize, StreamToolState>,
+    #[serde(default)]
+    pub(crate) pending_chat_tool_names: BTreeMap<usize, String>,
+    /// Choices that decoded a refusal, including an empty refusal string.
+    #[serde(default)]
+    pub(crate) chat_refusal_choices: std::collections::BTreeSet<usize>,
+    #[serde(default)]
+    pub(crate) active_anthropic_tool: Option<usize>,
+    #[serde(default)]
+    pub(crate) deferred_anthropic_tools: Vec<usize>,
+    /// Empty initial inputs remain placeholders until their blocks close without arguments.
+    #[serde(default)]
+    pub(crate) empty_anthropic_tool_inputs: std::collections::BTreeSet<usize>,
+    /// Reasoning text observed while DECODING, per output index, so a completed item
+    /// that repeats already-streamed text is not decoded twice.
+    pub(crate) decoded_reasoning: BTreeMap<usize, String>,
+    /// Output indexes whose encrypted reasoning payload was already decoded.
+    pub(crate) decoded_reasoning_encrypted: std::collections::BTreeSet<usize>,
+    /// Set once a tool call was observed while DECODING, so a terminal event that names no
+    /// stop reason can still report tool use.
+    pub(crate) decoded_tool_call: bool,
+    /// Text decoded from Responses, keyed by output index and then content index.
+    #[serde(default)]
+    pub(crate) decoded_response_text: BTreeMap<usize, BTreeMap<usize, String>>,
 
     pub(crate) response_created: bool,
     pub(crate) response_text_started: bool,
     pub(crate) response_text_output_index: Option<usize>,
     pub(crate) response_text: String,
-    pub(crate) response_reasoning_started: bool,
-    pub(crate) response_reasoning_output_index: Option<usize>,
-    pub(crate) response_reasoning_text: String,
+    /// Reasoning items being ENCODED, keyed by source content index. A response can carry
+    /// several reasoning items (GPT-5 emits one ahead of each tool call); each becomes its
+    /// own output item so none of their encrypted payloads is lost.
+    pub(crate) response_reasoning: BTreeMap<usize, ResponseReasoningState>,
+    /// Source indexes whose provider reasoning item id was already announced while DECODING.
+    pub(crate) decoded_reasoning_ids: std::collections::BTreeSet<usize>,
     pub(crate) next_response_output_index: usize,
     pub(crate) response_sequence_number: u64,
+    pub(crate) next_chat_tool_index: usize,
 
     pub(crate) reasoning_block_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
+}
+
+// One Responses reasoning output item under construction by the encoder.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ResponseReasoningState {
+    /// Set once the item's `added` event was emitted.
+    pub(crate) started: bool,
+    /// Set once the item's summary part opened, which happens on the first text delta. An
+    /// encrypted-only item never opens one, so it never has to close one either.
+    pub(crate) summary_started: bool,
+    pub(crate) output_index: Option<usize>,
+    /// Provider item id the encrypted reasoning was issued under. Used as the emitted item id
+    /// so the client's replay verifies upstream; `None` falls back to a synthesized id.
+    pub(crate) item_id: Option<String>,
+    pub(crate) text: String,
+    /// Opaque `encrypted_content` carried by a Responses reasoning item. Kept verbatim so
+    /// the emitted item stays replayable by the client even when no plaintext streamed.
+    pub(crate) encrypted: Option<String>,
+    #[serde(default)]
+    pub(crate) anthropic_signature: Option<String>,
+    /// Summary text held back while the item's provider id is still unknown. The item opens
+    /// once that id arrives, or once later output shows none is coming.
+    #[serde(default)]
+    pub(crate) pending_text: String,
 }
 
 // Tracks an in-progress streamed tool call across provider-specific deltas.
@@ -81,9 +128,20 @@ pub(crate) struct StreamToolState {
     /// own state and encodes later, the field is empty and the duplicate is
     /// emitted.
     pub(crate) decoded_arguments: String,
+    #[serde(default)]
+    pub(crate) has_decoded_identity: bool,
+    /// True when the source announced a `custom_tool_call`. The decoder then reads the call's
+    /// input only from the completed item, because some providers also stream argument deltas
+    /// whose JSON does not match that input.
+    #[serde(default)]
+    pub(crate) decoded_custom_call: bool,
     pub(crate) pending_arguments: String,
     pub(crate) started: bool,
     pub(crate) content_index: Option<usize>,
+    /// Position in the OpenAI Chat `tool_calls` array, assigned when ENCODING. Chat numbers
+    /// tool calls on their own, while Anthropic and Responses index the whole content array,
+    /// so the source index cannot be reused.
+    pub(crate) chat_tool_index: Option<usize>,
     pub(crate) response_output_index: Option<usize>,
     pub(crate) response_item_id: Option<String>,
 }
@@ -99,16 +157,31 @@ impl StreamTranslationState {
     }
 }
 
-/// Registry-backed streaming translator.
-#[derive(Default)]
-pub struct StreamTranslationEngine {
-    engine: TranslationEngine,
-}
-
 /// Codec contract for one provider streaming event format.
 pub trait StreamCodec: Send + Sync {
     /// Returns the stream format handled by this codec.
     fn format(&self) -> FormatId;
+
+    /// Returns whether a JSON event establishes stream completion.
+    fn is_terminal_event(&self, event: &Value) -> bool;
+
+    /// Returns whether decoding stops after yielding a terminal JSON event.
+    ///
+    /// The default keeps reading so codecs can emit trailing events, such as usage.
+    fn stops_at_terminal_event(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the SSE `[DONE]` marker establishes stream completion.
+    ///
+    /// The marker ends consumption even when this returns `false`; a terminal JSON event
+    /// must then have been observed to avoid a premature-EOF error.
+    fn sse_done_is_terminal(&self) -> bool;
+
+    /// Overrides the model reported by an encoded or preserved event.
+    ///
+    /// Called only when a served model was supplied, including for events emitted by `finish`.
+    fn stamp_streamed_response_model(&self, event: &mut Value, served_model: &str);
 
     /// Decodes one provider event into zero or more neutral events.
     fn decode_event(
@@ -194,47 +267,6 @@ impl StreamCodecRegistry {
     }
 }
 
-impl StreamTranslationEngine {
-    /// Creates a streaming engine from an explicit codec registry.
-    pub fn new(registry: StreamCodecRegistry) -> Self {
-        Self {
-            engine: TranslationEngine::with_registries(FormatRegistry::with_builtins(), registry),
-        }
-    }
-
-    /// Translates one source provider event into target provider events.
-    pub fn translate_event(
-        &self,
-        state: &mut StreamTranslationState,
-        source: impl Into<FormatId>,
-        target: impl Into<FormatId>,
-        event: &Value,
-    ) -> Result<Vec<Value>> {
-        self.engine.translate_event(state, source, target, event)
-    }
-
-    /// Finishes target-provider stream emission after the source stream closes.
-    pub fn finish(
-        &self,
-        state: &mut StreamTranslationState,
-        target: impl Into<FormatId>,
-    ) -> Result<Vec<Value>> {
-        self.engine.finish_stream(state, target)
-    }
-
-    /// Convenience helper using built-in codecs and error events instead of `Result`.
-    pub fn translate_event_with_builtins(
-        state: &mut StreamTranslationState,
-        source: impl Into<FormatId>,
-        target: impl Into<FormatId>,
-        event: &Value,
-    ) -> Vec<Value> {
-        Self::default()
-            .translate_event(state, source, target, event)
-            .unwrap_or_else(|error| vec![json!({"error": {"message": error.to_string()}})])
-    }
-}
-
 /// Decodes one provider stream event with the built-in codec registry.
 pub fn decode_stream_event(
     state: &mut StreamTranslationState,
@@ -266,7 +298,19 @@ pub(crate) fn encode_response_stream_event(
     let (preservation, normalized) = event.into_parts();
     if let Some(preservation) = preservation {
         let (source, raw) = preservation.into_parts();
-        if &source == target {
+        if let Err(error) = super::responses::validate_stream_output(&source, target, &raw) {
+            return target_codec.encode_event(
+                state,
+                LlmResponseChunk::DecodeError {
+                    message: error.to_string(),
+                },
+            );
+        }
+        // Invalid protocol data must become an error frame, not be replayed as ordinary data.
+        let has_decode_error = normalized
+            .iter()
+            .any(|chunk| matches!(chunk, LlmResponseChunk::DecodeError { .. }));
+        if &source == target && !has_decode_error {
             // Exact replay bypasses the target encoder's emitted JSON, but the encoder must
             // still observe every normalized chunk. Otherwise `finish` starts from empty state:
             // a clean EOF after a nonterminal provider event can omit or synthesize malformed

@@ -62,12 +62,15 @@ publish anything to PyPI.
 
 Create a root `vMAJOR.MINOR.PATCH` tag only when a real release has been approved. Tag pushes run:
 
-- Python release checks on Python 3.10 through 3.14;
+- Python release checks on Python 3.12 through 3.14;
 - Rust fmt, clippy, and workspace tests;
 - source distribution build;
 - full abi3 wheel matrix for Linux x86_64, Linux aarch64, macOS x86_64, macOS arm64,
   Windows x86_64, and Windows arm64;
 - native wheel smoke installs where the runner can execute the artifact.
+
+CI and distribution builds use Python 3.12 or newer. Package metadata and the wheel's stable ABI
+still target Python 3.10 or newer, but CI no longer tests Python 3.10 or 3.11.
 
 The workflow rejects release tags that do not exactly match `pyproject.toml`'s package version. For
 example, package version `0.2.0` must be released with the `v0.2.0` tag. The Rust workspace and
@@ -90,16 +93,69 @@ ready.
 The same tag publishes these crates to crates.io in dependency order:
 
 1. `switchyard-protocol`
-2. `switchyard-translation`
-3. `switchyard-libsy`
-4. `switchyard-llm-client`
-5. `switchyard-runner`
-6. `switchyard-server`
+2. `switchyard-costs`
+3. `switchyard-translation`
+4. `switchyard-libsy`
+5. `switchyard-llm-client`
+6. `prefill-router`
+7. `switchyard-runner`
+8. `switchyard-server`
 
 Add a repository Actions secret named `CARGO_REGISTRY_TOKEN` containing a crates.io API token that
-can publish all six crates and create new crates. The job waits for each version to reach the
+can publish all eight crates and create new crates. The job waits for each version to reach the
 crates.io index before publishing its dependents. If publication stops partway through, use
 GitHub's **Re-run failed jobs** action so successful crate jobs are not repeated.
+
+## Go Bindings
+
+After a stable release publishes to PyPI and creates its GitHub Release, the same workflow
+calls `go-packaging.yml` to build and test the matching Go distribution. Alpha releases and
+manual Python development builds skip this step.
+
+Go publication runs automatically after the packaged native and WASM consumer tests pass.
+The workflow needs permission to create `bindings/go/v*` tags. No separate Go approval,
+GitHub environment, or additional registry token is needed.
+
+The Go workflow is called directly because GitHub Releases created with `GITHUB_TOKEN` do not
+trigger another workflow. It uses the same source tag as the Python release. If Go publication
+fails, rerun its failed jobs or use the manual recovery steps in the
+[Go bindings README](../../bindings/go/README.md#publishing).
+
+## Relay Plugin Bundles
+
+Official Relay plugin bundles are built and distributed by
+[NeMo Relay Plugins](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases).
+They contain the native library, completed manifest, schema, and license
+notices. This delivery path does not require publishing
+`switchyard-nemo-relay-plugin` to crates.io or adding it to the crate list above.
+
+For Switchyard `0.3.0`, coordinate a plugin release pinned to the intended
+Switchyard release commit. The plugin's `release.toml` records its own version
+and `source.sha`. Versions can match, but the source pin establishes which
+Switchyard code is bundled. Follow the plugin repository's
+[release process](https://github.com/NVIDIA/NeMo-Relay-Plugins/blob/main/RELEASE.md)
+to review and publish its draft. A Switchyard tag alone does not publish it.
+
+Keep source-build validation and published-bundle validation as separate QA
+results. Before publication, build and package the exact source revision under
+test. Passing that path does not validate the eventual downloaded archive,
+sidecars, or repository access. Keep published-bundle validation pending until
+the official release is available.
+
+After publication, validate the delivery path from
+[the user installation guide](../../crates/switchyard-nemo-relay-plugin/README.md#install-a-released-bundle):
+
+1. Confirm the intended users can access the published release. Verify the
+   documented repository access and SSO/SAML requirements.
+2. Download each supported platform's archive and matching `.sha256` and
+   `.json` sidecars from that release. Verify the archive checksum and check
+   the metadata's source commit, platform, and tested Relay version.
+3. Extract the downloaded archive into a fresh installation directory. Follow
+   the documented registration, deployment configuration, trust policy, and
+   enablement steps using a supported official Relay runtime.
+4. Restart Relay and run a routed-request smoke test with the installed bundle.
+   Record the release tag, source commit, archive checksum, platform, Relay
+   version, and result. A local rebuild is not a substitute for this check.
 
 ## Local Metadata Helper
 

@@ -19,12 +19,15 @@ retries plus ordered candidate fallback.
 It depends on `switchyard-libsy`, `switchyard-protocol`, and
 `switchyard-translation`; no server, no provider SDK.
 
+With the opt-in `media` Cargo feature, per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
+resize images, and decode video frames. The client formats the result for each provider.
+
 ## Concepts
 
-- **Model configs.** A client is built from [`ModelConfig`] values, each keyed by a
-  [`ModelId`]. Each model has a default [`Backend`] and can have additional backends
-  for other wire formats. [`TranslatingLlmClient::call_rewrite_model`] uses the
-  request's metadata wire format when set, otherwise the model's default backend.
+- **Target configs.** Each [`ModelConfig`] has a target name, a default [`Backend`],
+  and optional backends for other wire formats. The target name selects settings.
+  `with_provider_model` supplies the model ID sent upstream. For example, targets
+  `efficient` and `capable` can use the same model with different reasoning efforts.
 - **Model ids.** A [`ModelId`] is a newtype over `String` that behaves like one — it
   derefs to `str`, compares against string literals, and converts from `&str` or
   `String` with `.into()`. Anywhere below that takes `impl Into<ModelId>` accepts a
@@ -34,10 +37,10 @@ It depends on `switchyard-libsy`, `switchyard-protocol`, and
   static `extra_headers`, default `extra_body` fields, and `max_retries`). The
   variant fixes the URL path and auth scheme (Bearer vs `x-api-key` +
   `anthropic-version`).
-- **Model rewrite.** The resolved [`ModelId`] is both the map key and the model id
-  sent upstream — it overwrites whatever `model` the request arrived with.
-- **Streaming is chosen by the request.** If the encoded body has `stream: true`
-  (i.e. `request.llm_request.stream`), you get `LlmResponse::Stream`; otherwise
+- **Model rewrite.** The selected target's provider model ID replaces the request's
+  `model` field. If no provider model is configured, the target name is used.
+- **Streaming is chosen by the encoded request body.** If the body has
+  `stream: true` after `extra_body` is applied, you get `LlmResponse::Stream`; otherwise
   `LlmResponse::Agg`. OpenAI Chat streaming requests default
   `stream_options.include_usage` to `true`; an explicit caller value is preserved.
 
@@ -47,8 +50,10 @@ Within this workspace:
 
 ```toml
 [dependencies]
+futures-util = "0.3"
+switchyard-libsy = { path = "../libsy" }
 switchyard-llm-client = { path = "../libsy-llm-client" }
-switchyard-protocol = { path = "../libsy-protocol" }
+switchyard-protocol = { path = "../protocol" }
 switchyard-translation = { path = "../switchyard-translation" }   # for WireFormat
 ```
 
@@ -69,7 +74,11 @@ fn build_client() -> switchyard_llm_client::Result<TranslatingLlmClient> {
         forward_auth: false,
         extra_headers: BTreeMap::new(),
         extra_body: BTreeMap::new(),
+        omit_body_fields: Default::default(),
+        reasoning_effort: None,
         max_retries: 2,
+        failure_cooldown: std::time::Duration::from_secs(5),
+        timeout: None,
     };
 
     let models = [ModelConfig::new(
@@ -95,7 +104,7 @@ async fn ask(client: &TranslatingLlmClient) -> switchyard_llm_client::Result<Str
         metadata: None,
     };
 
-    // model_name wins over request.llm_request.model; it is also sent upstream.
+    // The explicit target takes precedence over the request model field.
     let model = ModelId::from("gpt-4o-mini");
     let response = client.call_rewrite_model(request, Some(&model)).await?;
 
@@ -149,9 +158,15 @@ async fn stream(
 runs. The terminal outcome either already contains the answer or supplies the selected model and
 ordered fallbacks for the client to try. `ClientRouter::single` is the single-provider case:
 
+Routing-time calls run concurrently. If an algorithm drops one of its waiting
+call futures, the corresponding HTTP work is dropped while other calls continue.
+Ending or dropping the run drops all outstanding call handlers. A returned
+response stream stays alive until its consumer finishes or drops it. These are
+local cancellation guarantees; a provider may continue generation after disconnect.
+
 ```rust
 use std::sync::Arc;
-use switchyard_libsy::Algorithm;
+use switchyard_libsy::{Algorithm, RuntimeModels};
 use switchyard_llm_client::{ClientRouter, TranslatingLlmClient};
 use switchyard_protocol::Request;
 
@@ -159,10 +174,11 @@ async fn route(
     algorithm: Arc<dyn Algorithm>,
     client: Arc<TranslatingLlmClient>,
     request: Request,
+    models: Arc<RuntimeModels>,
 ) -> switchyard_libsy::Result<String> {
     let clients = ClientRouter::single(client);
     let (selected_model, _response) =
-        switchyard_llm_client::run(algorithm, clients, request, None).await?;
+        switchyard_llm_client::run(algorithm, clients, request, models, None).await?;
     Ok(selected_model.to_string())
 }
 ```
@@ -228,31 +244,80 @@ fn build_multi_format_client(
 
 - The `Backend` variant sets auth: OpenAI formats send `Authorization: Bearer <key>`;
   Anthropic sends `x-api-key: <key>` plus `anthropic-version`.
-- `request.metadata.http_headers` are forwarded upstream, **except** reserved ones:
-  `host`, `content-length`, `connection`, and the backend-owned
-  login, API-key, version, and content headers. So a caller's placeholder
-  credential never overrides the backend's real key.
+- By default, the client forwards caller-supplied `x-request-id` and `x-session-id`
+  from `request.metadata.http_headers` unless the caller marks them as connection-specific.
+  With `forward_auth`, application headers are forwarded, while connection, destination,
+  body, and the selected provider's owned headers are removed or rebuilt.
 - `HttpBackendConfig::forward_auth` uses the caller's credential instead of the
-  backend's configured key. OpenAI backends forward `authorization`,
-  `chatgpt-account-id`, and `x-openai-fedramp`. Anthropic backends forward
-  `authorization` or `x-api-key`; they also keep `oauth-*` values from
-  `anthropic-beta` and remove other caller-supplied beta values.
+  backend's configured key and forwards other application headers. OpenAI backends
+  normalize `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`.
+  Anthropic backends forward `authorization` or `x-api-key`; they also keep
+  `oauth-*` values from `anthropic-beta` and remove other caller-supplied beta values.
+  The forwarding backends in one route must use one credential family (OpenAI or
+  Anthropic) unless they all use the same scheme, host, and port, such as one LLM
+  gateway that accepts the caller's gateway key on every endpoint. Such a route
+  serves Chat Completions and Responses callers and forwards their bearer token
+  to every forwarding backend. Backends that send a configured key are not restricted.
+  Headers owned by other providers are preserved as application headers.
 - Per-backend custom headers go in `HttpBackendConfig::extra_headers`. Set credentials with
   `api_key`. OpenAI backends reject `Authorization`; Anthropic backends reject `x-api-key`
-  and `anthropic-version`. Header names are case-insensitive.
+  and `anthropic-version`. Header names are case-insensitive. Configured values replace
+  caller values for the same header name.
 - Per-target top-level request defaults go in `HttpBackendConfig::extra_body`.
   The merge is shallow and fields already present in the request take precedence.
+- Anthropic reconstruction preserves the caller's native `thinking` settings, including
+  disabled thinking and manual budgets. `output_config.effort` is kept separately.
+  Effort implies adaptive thinking only when native `thinking` is absent.
+  To replace either top-level field for a target, list it in `omit_body_fields` and
+  supply its replacement in `extra_body`. Omission runs before defaults are merged.
+  Target `reasoning_effort` overrides apply to OpenAI backends.
 - `HttpBackendConfig::max_retries` controls additional attempts after retryable
   transport failures, timeouts, HTTP 408/429, and 5xx responses. Buffered body
   transport failures are retried; streaming body failures are not replayed after
   the response has been returned.
+- If an OpenAI Chat backend explicitly rejects `chat_template_kwargs =
+  {"enable_thinking": false}` with HTTP 400 or 422, the client retries once without
+  that field. This compatibility retry is separate from `max_retries` and shares
+  the original timeout. `omit_body_fields` can remove it from the first attempt.
+- Codex endpoints whose URL path ends in `/backend-api/codex/responses` receive
+  string `input` as a message-item list, including preserved requests. Other
+  fields, array input, non-Codex endpoints, and the translation codec's exact
+  preservation remain unchanged.
+- `ModelConfig::with_responses_reasoning` controls Responses reasoning replay.
+  The default, `Auto`, uses the final outgoing model ID after body overrides,
+  falling back to the configured provider model when the field is omitted.
+  OpenAI targets use `PreserveEncrypted`: plaintext is removed and encrypted
+  provider state is retained. Stored reasoning IDs are retained unless the request sets
+  `store: false`. Other targets use `PreservePlaintext`: `summary` and `content`
+  are retained and opaque `encrypted_content` is removed. Switchyard's translated
+  Anthropic reasoning payload is always removed. Set `Drop` for a backend that
+  cannot consume provider reasoning. Messages and tool history are retained.
+- `HttpBackendConfig::failure_cooldown` skips completion calls to a backend briefly
+  after an exhausted transient failure. Zero disables it. State is shared per model
+  within the client. Calls resume when the cooldown expires. Deployment TOML defaults
+  `failure_cooldown_ms` to `5000` (5 seconds); set it to `0` to disable cooldown.
+  With `forward_auth`, HTTP 429 keeps its request-local retries and fallback while
+  leaving shared cooldown state unchanged.
+- `HttpBackendConfig::timeout` bounds one complete response, including retries,
+  retry delays, and every stream read. Expiry returns `LlmClientError::Timeout`,
+  either from the call or from the returned stream, which then ends. `None` leaves
+  the wait unbounded.
 
-Retries replay the same upstream request to the same model. Each candidate's
-`max_retries` budget is exhausted before candidate fallback advances to the next
-model. The worst case is `candidates × (max_retries + 1)` upstream requests, and
-total latency includes every candidate's capped `Retry-After` backoff. A transport
-failure can duplicate a request that the provider processed but did not finish
-returning.
+`run` and `decide` collect streams used during routing, including answers that an
+algorithm must inspect, before returning them to the algorithm. They retain the
+provider events for replay. After the configured retries, a client failure stops
+`run` or `decide` by default. Calls with `CallModel::recover_errors` enabled return
+the error to the algorithm so it can apply its fallback policy. Capability
+classifiers and advisor consults default to `fail_open = true`. Set `fail_open = false`
+to stop the request on their client failures. Recovery includes client errors and
+deadlines during stream collection. Custom hosts can honor the same flag when serving calls.
+
+Retries replay the same upstream request to the same model. After routing completes,
+non-timeout failures may try another completion candidate. A timeout stops the call;
+a connection that times out before it is established is a `Transport` failure.
+A transport failure can duplicate a request that the provider processed but did not
+finish returning. Each attempt is counted once; expiry during a retry delay or
+after a stream has started does not count another attempt.
 
 ## Errors
 
@@ -266,14 +331,13 @@ returning.
 | `RequestEncoding(msg)` | re-encoding an already-decoded request to the wire format failed (internal fault) |
 | `ResponseTranslation(msg)` | response decoding or encoding failed in the translation engine |
 | `Timeout { source }` | request or response body read exceeded its timeout |
-| `Transport { source }` | non-timeout connection or transport failure |
+| `Transport { source }` | connection failure, including a connect timeout, or another transport failure |
 | `ContextWindowExceeded { model, message }` | upstream 400 detected as a context overflow (checked before `UpstreamHttp`, so callers can evict-and-retry) |
-| `UpstreamHttp { status, body }` | any other non-2xx upstream response |
+| `UpstreamHttp { status, body, headers }` | any other non-2xx upstream response |
 | `InvalidResponse { source }` | the upstream response could not be decoded |
-| `Other(source)` | a client-specific failure outside the shared categories |
 
-[`switchyard_protocol::Request`]: ../libsy-protocol
-[`switchyard_protocol::Response`]: ../libsy-protocol
+[`switchyard_protocol::Request`]: ../protocol
+[`switchyard_protocol::Response`]: ../protocol
 [`libsy-proxy`]: ../libsy-proxy
 [`Backend`]: src/backend.rs
 [`HttpBackendConfig`]: src/backend.rs

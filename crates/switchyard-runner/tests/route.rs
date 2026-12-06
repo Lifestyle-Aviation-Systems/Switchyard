@@ -25,6 +25,7 @@ impl RoutedLlmClient for StubClient {
                 "plugin response",
             )),
             metadata: None,
+            upstream_headers: Default::default(),
         })
     }
 }
@@ -38,8 +39,8 @@ fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
         "semantic-target".to_string(),
         ModelId::from("semantic-target"),
     )]);
-    let algorithm = spec
-        .build("switchyard", &targets)
+    let (algorithm, models) = spec
+        .build_with_runtime_models("switchyard", &targets)
         .expect("identity target map should build");
     let clients = ClientRouter::new(
         BTreeMap::from([(ModelId::from("semantic-target"), client)])
@@ -54,7 +55,26 @@ fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
         None,
         None,
         Vec::new(),
+        models,
     )
+}
+
+#[test]
+fn runtime_model_builder_rejects_an_unknown_target() {
+    // Embedding hosts do not get DeploymentConfig's target prevalidation.
+    let spec = AlgorithmSpec::Passthrough {
+        target: "missing".to_string(),
+        subagents: None,
+    };
+    let error = match spec.build_with_runtime_models("embedded", &BTreeMap::new()) {
+        Ok(_) => panic!("unknown target should fail"),
+        Err(error) => error,
+    };
+
+    assert_eq!(
+        error.to_string(),
+        "route embedded references unknown target missing"
+    );
 }
 
 #[tokio::test]
@@ -69,7 +89,6 @@ async fn plugin_shaped_route_executes_without_runner_model_or_toml() {
         llm_request: text_request(Some("arbitrary-upstream-model".to_string()), "hello"),
         ..Request::default()
     };
-
     let output = route
         .execute(request, Some(observer))
         .await
@@ -118,6 +137,7 @@ impl RoutedLlmClient for LazyStreamClient {
         Ok(Response {
             llm_response: LlmResponse::Stream(stream),
             metadata: None,
+            upstream_headers: Default::default(),
         })
     }
 }
@@ -143,25 +163,6 @@ async fn route_returns_stream_without_polling_it() {
         LlmResponse::Stream(_)
     ));
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn algorithm_build_reports_unknown_configured_target() {
-    let spec = AlgorithmSpec::Random {
-        targets: vec!["missing".to_string()],
-        weights: None,
-        seed: None,
-    };
-
-    let error = match spec.build("plugin", &BTreeMap::new()) {
-        Ok(_) => panic!("unknown target should fail"),
-        Err(error) => error,
-    };
-
-    assert_eq!(
-        error.to_string(),
-        "route plugin references unknown target missing"
-    );
 }
 
 // Preserve checkpoint target order and explicit TOML overrides.

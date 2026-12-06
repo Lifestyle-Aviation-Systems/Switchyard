@@ -38,10 +38,11 @@ jobs:
               - "!.github/ISSUE_TEMPLATE/**"
               - "!.github/PULL_REQUEST_TEMPLATE.md"
               - "!.agents/skills/**/*.md"
+              - "!experimental/switchyard-desktop/**"
 
   # ruff is a hard gate — the codebase passes today, keep it that way.
   lint:
-    name: Lint (ruff)
+    name: Lint
     needs: changes
     if: needs.changes.outputs.full_ci == 'true'
     runs-on: ubuntu-latest
@@ -52,9 +53,11 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked
+      - name: actionlint
+        run: uvx --from pre-commit==4.5.0 pre-commit run actionlint --all-files
+      - run: uv sync --locked --no-install-project
       - name: ruff check
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
   # SPDX headers are a hard gate — every Python file must carry the exact
   # NVIDIA OSRB-required two-line form (SPDX-FileCopyrightText with the
@@ -106,14 +109,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
       - name: Install Rust components
         run: rustup component add rustfmt clippy
+      - name: Select Python for PyO3
+        run: echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo clippy (prefill-router)
+        run: cargo clippy -p switchyard-server --all-targets --features prefill-router --locked -- -D warnings
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: cargo test (prefill-router)
+        run: cargo test -p switchyard-runner --features prefill-router --locked
+      - name: cargo clippy (media)
+        run: cargo clippy --workspace --all-targets --features switchyard-py/media --locked -- -D warnings
+      - name: cargo test (media)
+        run: cargo test --workspace --features switchyard-py/media --locked
+
+  go:
+    name: Go bindings
+    needs: changes
+    if: needs.changes.outputs.full_ci == 'true'
+    uses: ./.github/workflows/go-bindings.yml
+
+  node:
+    name: TypeScript bindings and Pi example
+    needs: changes
+    if: needs.changes.outputs.full_ci == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.3'
+          cache: npm
+          cache-dependency-path: |
+            bindings/typescript/package-lock.json
+            examples/pi/package-lock.json
+            examples/vscode/package-lock.json
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: npm --prefix bindings/typescript ci
+      - run: npm --prefix bindings/typescript run build
+      - run: npm --prefix bindings/typescript run typecheck
+      - run: npm --prefix bindings/typescript test
+      - run: npm --prefix examples/pi ci
+      - run: npm --prefix examples/pi run typecheck
+      - run: npm --prefix examples/pi test
+      - run: npm --prefix examples/vscode ci --omit=dev
+      - run: npm --prefix examples/vscode test
 
   typecheck:
     name: Typecheck (mypy)
@@ -128,9 +184,9 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --locked
+      - run: uv sync --locked --no-install-project
       - name: mypy
-        run: uv run mypy switchyard
+        run: uv run --no-sync mypy switchyard
 
   # Unit tests on supported Python versions. Integration/e2e tests are
   # intentionally deselected here because they may need Docker, live provider
@@ -143,7 +199,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -154,6 +210,31 @@ jobs:
       - run: uv sync --locked
       - name: pytest
         run: uv run pytest tests/ -v -m "not integration"
+
+  litellm:
+    name: LiteLLM tests (no live providers)
+    needs: changes
+    if: needs.changes.outputs.full_ci == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/litellm
+    env:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "examples/litellm/uv.lock"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: uv sync --locked
+      - name: pytest
+        run: uv run --no-sync pytest tests -m "not e2e" -v
 
   # Regression guard: the default install of nemo-switchyard (without extras)
   # must NOT drag in torch / transformers / routellm / litellm /
@@ -178,16 +259,16 @@ jobs:
       - name: Verify slim install (no extras) succeeds
         working-directory: /tmp
         run: |
-          uv run --isolated --no-project --python 3.10 \
+          uv run --isolated --no-project --python 3.12 \
             --with "${SWITCHYARD_DEFAULT_PACKAGE}" \
-            python -c "import switchyard; print('import OK, version:', switchyard.__version__)"
+            python -c "import switchyard; from switchyard_rust.server import Server; print('import OK, version:', switchyard.__version__, 'server:', Server)"
           uv run --isolated --no-project --python 3.14 \
             --with "${SWITCHYARD_DEFAULT_PACKAGE}" \
-            python -c "import switchyard; print('import OK, version:', switchyard.__version__)"
+            python -c "import switchyard; from switchyard_rust.server import Server; print('import OK, version:', switchyard.__version__, 'server:', Server)"
       - name: Assert heavy packages absent from slim install
         working-directory: /tmp
         run: |
-          uv run --isolated --no-project --python 3.10 \
+          uv run --isolated --no-project --python 3.12 \
             --with "${SWITCHYARD_DEFAULT_PACKAGE}" \
             python - <<'PY'
           import importlib.util
@@ -217,9 +298,14 @@ jobs:
   ci-success:
     name: CI Success
     if: always()
-    needs: [changes, lint, spdx-headers, rust, typecheck, test, slim-install-smoke]
+    needs: [changes, lint, spdx-headers, rust, go, node, typecheck, test, litellm, slim-install-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Verify all jobs succeeded
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs.full_ci == 'false'
+      - name: Check documentation links
+        if: needs.changes.outputs.full_ci == 'false'
+        run: pipx run --spec 'pytest>=9,<10' pytest -q tests/test_mkdocs_repository_links.py

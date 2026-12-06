@@ -6,8 +6,6 @@
 mod advisor_gate;
 mod stage_router;
 
-use std::collections::HashSet;
-
 use prometheus::Registry;
 use serde::Serialize;
 
@@ -16,6 +14,10 @@ use stage_router::{StageRouterCumulative, StageRouterStatsSnapshot};
 
 const ADVISOR_GATE: &str = "advisor_gate";
 const STAGE_ROUTER: &str = "stage_router";
+// A composite route is a stage route under another name: CompositeRouter is
+// build_stage_route(..).with_name("composite") and its StageClassifier records
+// the same switchyard.stage_router.* instruments.
+const COMPOSITE: &str = "composite";
 
 /// Owns algorithm metric baselines behind the generic server stats interface.
 pub(super) struct AlgorithmStats {
@@ -41,16 +43,35 @@ impl AlgorithmStats {
         registry: Registry,
         algorithms: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let algorithms: HashSet<_> = algorithms.into_iter().collect();
-        let families = registry.gather();
-        Self {
-            advisor_gate_baseline: algorithms
-                .contains(ADVISOR_GATE)
-                .then(|| AdvisorGateCumulative::collect(&families)),
-            stage_router_baseline: algorithms
-                .contains(STAGE_ROUTER)
-                .then(|| StageRouterCumulative::collect(&families)),
+        let mut stats = Self {
             registry,
+            advisor_gate_baseline: None,
+            stage_router_baseline: None,
+        };
+        stats.add_algorithms(algorithms);
+        stats
+    }
+
+    /// Starts metric baselines for algorithms that do not have one yet.
+    pub(super) fn add_algorithms<'a>(&mut self, algorithms: impl IntoIterator<Item = &'a str>) {
+        let mut needs_advisor = false;
+        let mut needs_stage = false;
+        for algorithm in algorithms {
+            match algorithm {
+                ADVISOR_GATE => needs_advisor = self.advisor_gate_baseline.is_none(),
+                STAGE_ROUTER | COMPOSITE => needs_stage = self.stage_router_baseline.is_none(),
+                _ => {}
+            }
+        }
+        if !needs_advisor && !needs_stage {
+            return;
+        }
+        let families = self.registry.gather();
+        if needs_advisor {
+            self.advisor_gate_baseline = Some(AdvisorGateCumulative::collect(&families));
+        }
+        if needs_stage {
+            self.stage_router_baseline = Some(StageRouterCumulative::collect(&families));
         }
     }
 

@@ -3,8 +3,8 @@
 
 //! Model affinity as a single SDK component.
 //!
-//! [`AffinityRouter`] retains the first model chosen for a request's stable identity and
-//! forces that model on later requests sharing the identity. It is one object that plays
+//! [`AffinityRouter`] retains the first model and category chosen for a request's stable identity
+//! and forces that decision on later requests sharing the identity. It is one object that plays
 //! both SDK roles, so registering it as a processor and a classifier cannot drift apart:
 //!
 //! - As a [`Processor`] it *writes* the assignment: [`Event::Decision`] carries the request
@@ -24,15 +24,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use switchyard_protocol::{ContentBlock, Message, ModelId, Request, Role};
+use switchyard_protocol::{Category, ContentBlock, Message, ModelId, Request, Role};
 
 use crate::core::algorithm::{Driver, RoutingIdentity};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::core::processor::{Event, Processor};
+use crate::core::state::State;
 
 /// Upper bound on retained assignments, keeping the process-local map from growing
 /// without limit; the oldest entry is evicted once the bound is reached.
-const MAX_ASSIGNMENTS: usize = 4096;
+pub(crate) const MAX_ASSIGNMENTS: usize = 4096;
 
 /// How often the classifier re-decides a session's target.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -47,18 +48,70 @@ pub enum ClassifyTrigger {
     NewSession,
 }
 
-/// Anthropic carries tool results as a `Role::User` message, so role alone cannot tell a
-/// human turn from a tool continuation.
-fn is_user_turn(message: &Message) -> bool {
+/// Tool results and standalone Codex environment updates do not start a user turn.
+pub(crate) fn is_user_turn(message: &Message) -> bool {
     message.role == Role::User
-        && !message
-            .content
-            .iter()
-            .all(|block| matches!(block, ContentBlock::ToolResult(_)))
+        && message.content.iter().any(|block| {
+            !matches!(block, ContentBlock::ToolResult(_)) && !is_environment_context(block)
+        })
+}
+
+fn is_environment_context(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Text { text } if text.trim()
+        .strip_prefix("<environment_context>")
+        .and_then(|context| context.split_once("</environment_context>"))
+        .is_some_and(|(_, rest)| rest.trim().is_empty()))
+}
+
+fn is_environment_update(message: &Message) -> bool {
+    message.role == Role::User
+        && !message.content.is_empty()
+        && message.content.iter().all(is_environment_context)
+}
+
+/// Inline instructions and standalone Codex environment updates sit between turns.
+/// Turn detection skips them when it looks for the previous message.
+pub(crate) fn is_turn_context(message: &Message) -> bool {
+    matches!(message.role, Role::System | Role::Developer) || is_environment_update(message)
 }
 
 pub(crate) fn has_new_user_turn(messages: &[Message]) -> bool {
-    messages.last().is_some_and(is_user_turn)
+    messages
+        .iter()
+        .rev()
+        .find(|message| !is_turn_context(message))
+        .is_some_and(is_user_turn)
+}
+
+/// Who started the request, `user` or `agent` (GitHub Copilot's convention).
+const INITIATOR_HEADER: &str = "x-initiator";
+
+/// The client's `x-initiator` header: `Some(true)` when a person wrote the
+/// request, `Some(false)` for the agent's own follow-up calls, `None` when the
+/// header is absent or unrecognized and the message shape decides.
+pub(crate) fn initiated_by_user(request: &Request) -> Option<bool> {
+    let value = request
+        .metadata
+        .as_ref()?
+        .http_headers
+        .as_ref()?
+        .get(INITIATOR_HEADER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if value.eq_ignore_ascii_case("user") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("agent") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `request` opens a user turn: the `x-initiator` header says so, or else
+/// its newest message is the user's.
+pub(crate) fn starts_user_turn(request: &Request) -> bool {
+    initiated_by_user(request).unwrap_or_else(|| has_new_user_turn(&request.llm_request.messages))
 }
 
 /// Retains a model per request identity and forces it on later matching requests.
@@ -85,7 +138,7 @@ pub struct AffinityRouter {
     ///
     /// Held on the instance so the two roles share one process-local map through a
     /// single registered [`Arc`](std::sync::Arc); bounded by [`MAX_ASSIGNMENTS`].
-    assignments: Mutex<HashMap<RoutingIdentity, ModelId>>,
+    assignments: Mutex<HashMap<RoutingIdentity, (ModelId, Option<Category>)>>,
     /// Whether the "no identity to key on" warning has already been emitted.
     unkeyed_warning_emitted: AtomicBool,
 }
@@ -124,6 +177,17 @@ impl AffinityRouter {
     pub fn with_latch_only(mut self, models: impl IntoIterator<Item = impl Into<ModelId>>) -> Self {
         self.latch_only = Some(models.into_iter().map(Into::into).collect());
         self
+    }
+
+    /// Drops the assignments retained for `session`, including its sub-agents'.
+    pub(crate) fn release_session(&self, session: &str) {
+        self.assignments
+            .lock()
+            .retain(|identity, _| match identity {
+                RoutingIdentity::Session(id) | RoutingIdentity::Subagent { session: id, .. } => {
+                    id != session
+                }
+            });
     }
 
     /// Whether a decision for `model` should be retained.
@@ -169,22 +233,25 @@ impl AffinityRouter {
 }
 
 #[async_trait]
-impl<S> Processor<S> for AffinityRouter
-where
-    S: Send + 'static,
-{
-    async fn process(&self, _state: &mut S, event: Event<'_>) -> crate::Result<()> {
+impl Processor for AffinityRouter {
+    async fn process(&self, _state: &mut State, event: Event<'_>) -> crate::Result<()> {
         if let Event::Decision {
             request,
             selected_model_id,
+            category,
+            ..
         } = event
             && let Some(key) = self.affinity_key(request)
         {
             let mut assignments = self.assignments.lock();
             let writable = self.release_on_user_turn || !assignments.contains_key(&key);
             if self.should_latch(selected_model_id) && writable {
-                evict_if_full(&mut assignments);
-                assignments.insert(key, selected_model_id.clone());
+                evict_if_full(&mut assignments, &key);
+                assignments.insert(key, (selected_model_id.clone(), category));
+            } else if self.release_on_user_turn && starts_user_turn(request) {
+                // The new turn was decided for a model that is not retained, so the
+                // previous turn's hold must not reach this turn's tool calls.
+                assignments.remove(&key);
             }
         }
         Ok(())
@@ -224,30 +291,43 @@ fn first_user_message_hash(request: &Request) -> Option<String> {
 }
 
 #[async_trait]
-impl<S> Classifier<S> for AffinityRouter
-where
-    S: Send + 'static,
-{
+impl Classifier for AffinityRouter {
     async fn score(
         &self,
-        _state: &mut S,
+        _state: &mut State,
         request: &mut Request,
-        _driver: Option<&Driver>,
+        driver: &Driver,
     ) -> crate::Result<(Classification, Option<switchyard_protocol::Response>)> {
         let Some(key) = self.affinity_key(request) else {
             return Ok((Classification::Scores(Vec::new()), None));
         };
         // Abstaining rather than clearing keeps this read path free of writes, so the judge
         // decides the turn whatever order concurrent latches land in.
-        if self.release_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
+        if self.release_on_user_turn && starts_user_turn(request) {
             return Ok((Classification::Scores(Vec::new()), None));
         }
-        let assigned = self.assignments.lock().get(&key).cloned();
+        // An empty `any` group carries no information about which models are still
+        // available, so it must not be read as "every assignment is now stale".
+        let available = driver.models_for(&Category::Any);
+        let mut assignments = self.assignments.lock();
+        let assigned = assignments.get(&key).cloned();
+        let assigned = match assigned.as_ref() {
+            Some((target, _)) if !available.is_empty() && !available.contains(target) => {
+                assignments.remove(&key);
+                None
+            }
+            assigned => assigned,
+        };
+        if assigned.is_some() {
+            driver.set_evidence(serde_json::json!({"source": "retained"}));
+        }
         Ok((
             Classification::Scores(match assigned {
-                Some(target) => vec![Score {
+                Some((target, category)) => vec![Score {
                     confidence: 1.0,
-                    target,
+                    target: target.clone(),
+                    category: category.clone(),
+                    target_locked: true,
                 }],
                 None => Vec::new(),
             }),
@@ -256,9 +336,13 @@ where
     }
 }
 
-/// Evicts one arbitrary assignment when the map has reached [`MAX_ASSIGNMENTS`].
-pub(crate) fn evict_if_full<V>(retained: &mut HashMap<RoutingIdentity, V>) {
+/// Evicts one arbitrary assignment when a new identity needs room in a full map.
+pub(crate) fn evict_if_full<V>(
+    retained: &mut HashMap<RoutingIdentity, V>,
+    identity: &RoutingIdentity,
+) {
     if retained.len() >= MAX_ASSIGNMENTS
+        && !retained.contains_key(identity)
         && let Some(evicted) = retained.keys().next().cloned()
     {
         retained.remove(&evicted);
@@ -273,11 +357,67 @@ mod tests {
 
     use switchyard_protocol::{LlmRequest, Metadata, ToolResult, text_request};
 
+    use crate::core::algorithm::RuntimeModels;
+
     /// Boxed, thread-safe error type keeping the test helpers ergonomic.
     type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
+    #[test]
+    fn environment_updates_preserve_real_user_content() {
+        let context =
+            "<environment_context><current_date>2026-10-31</current_date></environment_context>";
+        assert!(!is_user_turn(&Message::text(
+            Role::User,
+            format!(" {context}\n")
+        )));
+        assert!(is_user_turn(&Message::text(
+            Role::User,
+            format!("{context}\nfix the parser")
+        )));
+        assert!(is_user_turn(&Message::text(
+            Role::User,
+            format!("explain this: {context}")
+        )));
+        let mut mixed = Message::text(Role::User, context);
+        mixed.content.push(ContentBlock::Text {
+            text: "fix the parser".into(),
+        });
+        assert!(is_user_turn(&mixed));
+        for (role, expected) in [
+            (Role::User, true),
+            (Role::Assistant, false),
+            (Role::Tool, false),
+        ] {
+            assert_eq!(
+                has_new_user_turn(&[
+                    Message::text(role, "follow-up"),
+                    Message::text(Role::User, context),
+                    Message::text(Role::System, "System guidance"),
+                    Message::text(Role::Developer, "Developer guidance"),
+                ]),
+                expected
+            );
+        }
+    }
+
     fn fixed_model(target: &str) -> ModelId {
         ModelId::from(target)
+    }
+
+    fn driver() -> Driver {
+        Driver::new(
+            "test",
+            Arc::new(RuntimeModels::new(
+                [(
+                    Category::Any,
+                    ["model-a", "model-b", "weak", "strong"]
+                        .map(ModelId::from)
+                        .to_vec(),
+                )]
+                .into(),
+            )),
+        )
+        .0
     }
 
     fn request(metadata: Metadata) -> Request {
@@ -334,7 +474,7 @@ mod tests {
     /// Folds a request and its decision through the router, retaining `model`.
     async fn retain(
         router: &AffinityRouter,
-        state: &mut (),
+        state: &mut State,
         request: &mut Request,
         model: &'static str,
     ) -> Result<(), BoxErr> {
@@ -345,6 +485,8 @@ mod tests {
                 Event::Decision {
                     request,
                     selected_model_id: &selected_model_id,
+                    category: None,
+                    driver: &driver(),
                 },
             )
             .await?;
@@ -354,10 +496,10 @@ mod tests {
     /// Scores through the definitive classification variant used by affinity.
     async fn scores(
         classifier: &dyn Classifier,
-        state: &mut (),
+        state: &mut State,
         request: &mut Request,
     ) -> Result<Vec<Score>, BoxErr> {
-        match classifier.score(state, request, None).await?.0 {
+        match classifier.score(state, request, &driver()).await?.0 {
             Classification::Scores(scores) => Ok(scores),
             Classification::Ambiguous(_) => Err("affinity never returns ambiguous scores".into()),
         }
@@ -366,7 +508,7 @@ mod tests {
     #[tokio::test]
     async fn session_retains_first_model_across_requests() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut first = request(session("session-1", "agent-a"));
         retain(&router, &mut state, &mut first, "model-a").await?;
@@ -383,7 +525,7 @@ mod tests {
     #[tokio::test]
     async fn subagent_only_retains_children_without_latching_root_traffic() -> Result<(), BoxErr> {
         let router = AffinityRouter::for_subagents();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut root = request(session("session-1", "root-agent"));
         retain(&router, &mut state, &mut root, "model-a").await?;
@@ -403,7 +545,7 @@ mod tests {
     #[tokio::test]
     async fn first_decision_wins() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut req = request(session("session-1", "agent-a"));
         retain(&router, &mut state, &mut req, "model-a").await?;
@@ -419,9 +561,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_drops_a_sessions_subagents_but_not_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        let mut root = request(session("session-1", "root"));
+        let mut child = request(subagent("child-1", "task-1"));
+        let mut other = request(session("session-2", "root"));
+        for request in [&mut root, &mut child, &mut other] {
+            retain(&router, &mut state, request, "model-a").await?;
+        }
+
+        router.release_session("session-1");
+        assert!(scores(&router, &mut state, &mut root).await?.is_empty());
+        assert!(scores(&router, &mut state, &mut child).await?.is_empty());
+        assert_eq!(scores(&router, &mut state, &mut other).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn subagent_is_keyed_by_agent_not_task() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut first = request(subagent("child-1", "task-1"));
         retain(&router, &mut state, &mut first, "model-a").await?;
@@ -439,7 +599,7 @@ mod tests {
     #[tokio::test]
     async fn distinct_subagents_are_assigned_independently() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         // One child in the session is pinned...
         retain(
@@ -459,7 +619,7 @@ mod tests {
     #[tokio::test]
     async fn subagent_does_not_inherit_session_assignment() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         // The session root is pinned, but a sub-agent is keyed separately...
         retain(
@@ -479,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn classifier_abstains_without_a_session() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         // No session id at all: nothing to key on.
         let mut req = request(Metadata::default());
@@ -490,7 +650,7 @@ mod tests {
     #[tokio::test]
     async fn message_hash_fallback_uses_the_first_user_message() -> Result<(), BoxErr> {
         let router = AffinityRouter::new().with_message_hash_fallback();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut first = task_request(
             None,
@@ -529,7 +689,7 @@ mod tests {
     async fn subagents_only_root_traffic_does_not_warn() -> Result<(), BoxErr> {
         // Abstaining on root traffic is this mode's contract, so it must not warn.
         let router = AffinityRouter::for_subagents();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut root = request(session("session-1", "agent-1"));
         assert!(scores(&router, &mut state, &mut root).await?.is_empty());
@@ -551,9 +711,9 @@ mod tests {
             metadata: None,
         };
         let text_only = request(Message::text(Role::User, "Implement the parser."));
-        let text_with_reasoning = request(Message {
-            role: Role::User,
-            content: vec![
+        let text_with_reasoning = request(Message::new(
+            Role::User,
+            vec![
                 ContentBlock::Text {
                     text: "Implement the parser.".to_string(),
                 },
@@ -563,7 +723,7 @@ mod tests {
                     details: Vec::new(),
                 },
             ],
-        });
+        ));
 
         assert_eq!(
             first_user_message_hash(&text_only),
@@ -574,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_session_takes_precedence_over_message_hash() -> Result<(), BoxErr> {
         let router = AffinityRouter::new().with_message_hash_fallback();
-        let mut state = ();
+        let mut state = State::default();
 
         let mut first = task_request(
             Some(session("session-1", "agent-a")),
@@ -600,7 +760,7 @@ mod tests {
     async fn subagent_without_a_session_abstains_and_warns() -> Result<(), BoxErr> {
         for session_id in [None, Some(String::new())] {
             let router = AffinityRouter::new().with_message_hash_fallback();
-            let mut state = ();
+            let mut state = State::default();
             let mut subagent = task_request(
                 Some(Metadata {
                     session_id,
@@ -629,7 +789,7 @@ mod tests {
         let router = Arc::new(AffinityRouter::new());
         let processor: Arc<dyn Processor> = router.clone();
         let classifier: Arc<dyn Classifier> = router;
-        let mut state = ();
+        let mut state = State::default();
 
         let mut first = request(session("session-1", "agent-a"));
         processor
@@ -638,6 +798,8 @@ mod tests {
                 Event::Decision {
                     request: &mut first,
                     selected_model_id: &fixed_model("model-a"),
+                    category: None,
+                    driver: &driver(),
                 },
             )
             .await?;
@@ -654,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn decision_without_an_affinity_identity_is_ignored() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
         let mut unkeyed = request(Metadata::default());
 
         router
@@ -663,6 +825,8 @@ mod tests {
                 Event::Decision {
                     request: &mut unkeyed,
                     selected_model_id: &fixed_model("model-a"),
+                    category: None,
+                    driver: &driver(),
                 },
             )
             .await?;
@@ -675,7 +839,7 @@ mod tests {
     #[tokio::test]
     async fn decisions_retain_their_originating_request_identity() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
         let mut first = request(session("session-1", "agent-a"));
         let mut second = request(session("session-2", "agent-b"));
 
@@ -687,6 +851,8 @@ mod tests {
                 Event::Decision {
                     request: &mut second,
                     selected_model_id: &fixed_model("model-b"),
+                    category: None,
+                    driver: &driver(),
                 },
             )
             .await?;
@@ -696,6 +862,8 @@ mod tests {
                 Event::Decision {
                     request: &mut first,
                     selected_model_id: &fixed_model("model-a"),
+                    category: None,
+                    driver: &driver(),
                 },
             )
             .await?;
@@ -716,7 +884,7 @@ mod tests {
     #[tokio::test]
     async fn distinct_sessions_are_assigned_independently() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         retain(
             &router,
@@ -759,7 +927,7 @@ mod tests {
     #[tokio::test]
     async fn subagent_without_an_agent_id_abstains_and_warns() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         // The sub-agent flag is set but no agent id is present, so no key can be formed;
         // the request is neither retained nor scored.
@@ -781,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn assignments_are_bounded_by_the_cap() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
-        let mut state = ();
+        let mut state = State::default();
 
         // One distinct session past the cap forces exactly one eviction.
         for index in 0..=MAX_ASSIGNMENTS {
@@ -801,23 +969,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn updates_at_capacity_preserve_other_sessions() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new().with_release_on_user_turn();
+        let mut state = State::default();
+        for index in 0..MAX_ASSIGNMENTS {
+            retain(
+                &router,
+                &mut state,
+                &mut request(session(&format!("session-{index}"), "agent-a")),
+                "model-a",
+            )
+            .await?;
+        }
+        let identities: Vec<_> = router.assignments.lock().keys().cloned().collect();
+        let [
+            RoutingIdentity::Session(other),
+            RoutingIdentity::Session(updated),
+            ..,
+        ] = identities.as_slice()
+        else {
+            return Err("expected root session identities".into());
+        };
+        // Update a different entry from the one capacity eviction would remove.
+        retain(
+            &router,
+            &mut state,
+            &mut request(session(updated, "agent-a")),
+            "model-b",
+        )
+        .await?;
+        assert_eq!(router.assignments.lock().len(), MAX_ASSIGNMENTS);
+        for (session_id, expected) in [(other, "model-a"), (updated, "model-b")] {
+            let mut continued = request(session(session_id, "agent-a"));
+            continued
+                .llm_request
+                .messages
+                .push(Message::text(Role::Tool, "ok"));
+            let retained = scores(&router, &mut state, &mut continued).await?;
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].target.as_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn release_on_user_turn_drops_the_assignment_only_when_the_user_speaks()
     -> Result<(), BoxErr> {
         let router = AffinityRouter::new().with_release_on_user_turn();
-        let mut state = ();
+        let mut state = State::default();
         let mut opening = task_request(Some(session("session-1", "agent-a")), "add caching", None);
         retain(&router, &mut state, &mut opening, "weak").await?;
 
         // A tool continuation holds the assignment, so no judge call.
         let mut continued = opening.clone();
-        continued.llm_request.messages.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult(ToolResult {
+        continued.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: "call-1".to_string(),
                 content: Vec::new(),
                 is_error: None,
             })],
-        });
+        ));
         assert_eq!(
             scores(&router, &mut state, &mut continued)
                 .await?
@@ -837,9 +1049,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_turn_decided_for_an_unlatched_model_ends_the_previous_hold()
+    -> Result<(), BoxErr> {
+        let router = AffinityRouter::new()
+            .with_release_on_user_turn()
+            .with_latch_only(["strong"]);
+        let mut state = State::default();
+        let mut escalated =
+            task_request(Some(session("session-1", "agent-a")), "add caching", None);
+        retain(&router, &mut state, &mut escalated, "strong").await?;
+
+        let mut spoke = task_request(
+            Some(session("session-1", "agent-a")),
+            "add caching",
+            Some("now add a test"),
+        );
+        retain(&router, &mut state, &mut spoke, "weak").await?;
+
+        // The new turn's tool continuation is not held on the earlier turn's model.
+        let mut continued = spoke.clone();
+        continued.llm_request.messages.push(Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "call-1".to_string(),
+                content: Vec::new(),
+                is_error: None,
+            })],
+        ));
+        assert!(
+            scores(&router, &mut state, &mut continued)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn latch_only_retains_matching_models() -> Result<(), BoxErr> {
         let router = AffinityRouter::new().with_latch_only(["strong"]);
-        let mut state = ();
+        let mut state = State::default();
         let mut req = request(session("session-1", "agent-a"));
 
         // A "weak" decision is not retained — a later turn is not latched.
@@ -854,6 +1102,31 @@ mod tests {
                 .first()
                 .map(|s| s.target.as_str()),
             Some("strong")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unprovisioned_any_group_does_not_evict_assignments() -> Result<(), BoxErr> {
+        let router = AffinityRouter::new();
+        let mut state = State::default();
+        let mut req = request(session("session-1", "agent-a"));
+        retain(&router, &mut state, &mut req, "model-a").await?;
+
+        let empty = Driver::new("test", Arc::new(RuntimeModels::default())).0;
+        let (classification, _) = router.score(&mut state, &mut req, &empty).await?;
+        let Classification::Scores(retained) = classification else {
+            return Err("affinity never returns ambiguous scores".into());
+        };
+        assert_eq!(retained.first().map(|s| s.target.as_str()), Some("model-a"));
+
+        // The assignment survived, so a later turn with the group present still latches.
+        assert_eq!(
+            scores(&router, &mut state, &mut req)
+                .await?
+                .first()
+                .map(|s| s.target.as_str()),
+            Some("model-a")
         );
         Ok(())
     }

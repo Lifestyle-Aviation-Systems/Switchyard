@@ -5,11 +5,9 @@
 //! fold in on [`Event::Request`], the generated turn's shape on
 //! [`Event::ModelResponse`], and the trigger classifier reads both.
 
-use async_trait::async_trait;
-
 use crate::Result;
 use crate::algorithms::util::tool_signals::ToolSignals;
-use crate::core::processor::{Event, Processor};
+use crate::core::processor::Event;
 
 use super::turn::{has_tool_use, visible_text};
 
@@ -34,9 +32,8 @@ pub(super) struct TurnSignals {
 /// Fills [`GateSignals`], each event writing its own side.
 pub(super) struct GateSignalProcessor;
 
-#[async_trait]
-impl Processor<GateSignals> for GateSignalProcessor {
-    async fn process(&self, state: &mut GateSignals, event: Event<'_>) -> Result<()> {
+impl GateSignalProcessor {
+    pub(super) async fn process(&self, state: &mut GateSignals, event: Event<'_>) -> Result<()> {
         match event {
             Event::Request { request, .. } => {
                 state.conversation = ToolSignals::from_request(request, None);
@@ -56,6 +53,7 @@ impl Processor<GateSignals> for GateSignalProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::testing::empty_driver;
     use switchyard_protocol::{
         AggLlmResponse, ContentBlock, LlmRequest, Message, ModelId, Request, ResponseOutput, Role,
         ToolCall, ToolResult,
@@ -67,16 +65,16 @@ mod tests {
                 messages: vec![
                     Message::text(Role::User, "build X"),
                     Message::text(Role::Assistant, "working"),
-                    Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::ToolResult(ToolResult {
+                    Message::new(
+                        Role::User,
+                        vec![ContentBlock::ToolResult(ToolResult {
                             tool_call_id: "t1".to_string(),
                             content: vec![ContentBlock::Text {
                                 text: "ok".to_string(),
                             }],
                             is_error: None,
                         })],
-                    },
+                    ),
                 ],
                 ..LlmRequest::default()
             },
@@ -88,6 +86,7 @@ mod tests {
     fn tool_call_agg() -> AggLlmResponse {
         AggLlmResponse {
             outputs: vec![ResponseOutput {
+                url_citations: Vec::new(),
                 role: Role::Assistant,
                 content: vec![
                     ContentBlock::Text {
@@ -116,7 +115,7 @@ mod tests {
                 &mut state,
                 Event::Request {
                     request: &mut request,
-                    driver: None,
+                    driver: &empty_driver(),
                 },
             )
             .await?;
@@ -153,6 +152,8 @@ mod tests {
                 Event::Decision {
                     request: &mut request,
                     selected_model_id: &selected,
+                    category: None,
+                    driver: &empty_driver(),
                 },
             )
             .await?;
