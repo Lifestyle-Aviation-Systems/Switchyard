@@ -777,7 +777,7 @@ pub enum LlmClassifierConfig {
 }
 
 impl LlmTaskClassifier {
-    /// Confines failover to the routed group; see [`FallThrough::with_group_scoped_fallback`].
+    /// Confines failover to the routed group instead of continuing into `models.any`.
     ///
     /// Applies to custom and direct modes, whose verdicts name a model group. The runner
     /// rejects it on the other modes at configuration load.
