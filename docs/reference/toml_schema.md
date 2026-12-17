@@ -317,6 +317,7 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | Key | Required | Meaning |
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
+| `fallbacks` | No | Ordered target names tried when `target` fails with a retryable error, such as a transport error, HTTP 429 or a 5xx response. Defaults to none. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
 ### `random`
